@@ -1,7 +1,9 @@
 package enrichmenttransition
 
 import (
+	"reflect"
 	"testing"
+	"time"
 
 	"cafe-persistence/internal/domain"
 	"cafe-persistence/internal/wallettransition"
@@ -325,9 +327,9 @@ func TestApplyEnrichmentTransition_MissingDoneNeedsObservedOrNotObservedChain(t 
 	}
 }
 
-// Design §5.8, Existing enrichment: until OC-P43, DONE, ERROR, RUNNING are rejected with the stored status (an all-error DONE
+// Design §5.8, Existing enrichment: until OC-P43b, DONE and ERROR are rejected with the stored status (an all-error DONE
 // included, row unchanged); another id with target PENDING on a terminal row is already_terminal.
-func TestApplyEnrichmentTransition_ExistingRowUntilOCP43(t *testing.T) {
+func TestApplyEnrichmentTransition_ExistingRowUntilOCP43b(t *testing.T) {
 	db := openDB(t)
 	user := uuid.New()
 	errChain := domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "nonce_unread"}
@@ -336,9 +338,6 @@ func TestApplyEnrichmentTransition_ExistingRowUntilOCP43(t *testing.T) {
 		e := doneCmd(user, "t-new", errChain)
 		e.TargetState, e.Error = domain.EnrichmentStatusError, "boom"
 		cmds["ERROR"] = e
-		r := doneCmd(user, "t-new")
-		r.TargetState, r.Result = domain.EnrichmentStatusRunning, nil
-		cmds["RUNNING"] = r
 		for name, cmd := range cmds {
 			sid := seedScan(t, db, user, scan.StateSUCCESS)
 			id := seedEnrichment(t, db, sid, user, status)
@@ -358,6 +357,128 @@ func TestApplyEnrichmentTransition_ExistingRowUntilOCP43(t *testing.T) {
 		res := Apply(db, sid, id, pendingCmd(user, "t-late"))
 		if res.Outcome != wallettransition.OutcomeAlreadyTerminal || res.Status == nil || *res.Status != status {
 			t.Fatalf("PENDING on %s: %+v", status, res)
+		}
+	}
+}
+
+func runningCmd(user uuid.UUID, transitionID string) Command {
+	c := pendingCmd(user, transitionID)
+	c.TargetState, c.Result = domain.EnrichmentStatusRunning, nil
+	return c
+}
+
+func readEnrichment(t *testing.T, db *gorm.DB, id uuid.UUID) domain.ScanEnrichmentEntity {
+	t.Helper()
+	var row domain.ScanEnrichmentEntity
+	if err := db.Where("enrichment_id = ?", id).First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+// Design §5.9 Write, CA4.2: RUNNING on a PENDING row applies; status, transition_id and updated_at change, chains and error do not.
+func TestApplyEnrichmentTransition_RunningOnPendingApplies(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID := seedScan(t, db, user, scan.StateSUCCESS)
+	id := seedEnrichment(t, db, scanID, user, domain.EnrichmentStatusPending)
+	before := readEnrichment(t, db, id)
+	var scanBefore domain.ScanResultEntity
+	if err := db.Where("id = ?", scanID).First(&scanBefore).Error; err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+
+	res := Apply(db, scanID, id, runningCmd(user, "t-run"))
+	if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusRunning {
+		t.Fatalf("result %+v", res)
+	}
+	after := readEnrichment(t, db, id)
+	if after.Status != domain.EnrichmentStatusRunning || after.TransitionID != "t-run" || !after.UpdatedAt.After(before.UpdatedAt) {
+		t.Fatalf("row %+v, before %+v", after, before)
+	}
+	if after.Chains != before.Chains || after.Error != before.Error {
+		t.Fatalf("chains or error changed: %+v", after)
+	}
+	var scanAfter domain.ScanResultEntity
+	if err := db.Where("id = ?", scanID).First(&scanAfter).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(scanBefore, scanAfter) {
+		t.Fatalf("scan_results changed: %+v -> %+v", scanBefore, scanAfter)
+	}
+	if res := Apply(db, scanID, id, runningCmd(user, "t-run")); res.Outcome != wallettransition.OutcomeAlreadyApplied {
+		t.Fatalf("replay %+v", res)
+	}
+}
+
+// Design §5.9 (classify), §5.12: RUNNING with a new id on RUNNING is already_running; on DONE or ERROR already_terminal;
+// the row is unchanged in both cases.
+func TestApplyEnrichmentTransition_RunningOnRunningOrTerminal(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	want := map[string]string{
+		domain.EnrichmentStatusRunning: wallettransition.OutcomeAlreadyRunning,
+		domain.EnrichmentStatusDone:    wallettransition.OutcomeAlreadyTerminal,
+		domain.EnrichmentStatusError:   wallettransition.OutcomeAlreadyTerminal,
+	}
+	for status, outcome := range want {
+		scanID := seedScan(t, db, user, scan.StateSUCCESS)
+		id := seedEnrichment(t, db, scanID, user, status)
+		before := readEnrichment(t, db, id)
+		res := Apply(db, scanID, id, runningCmd(user, "t-late"))
+		if res.Outcome != outcome || res.Status == nil || *res.Status != status {
+			t.Fatalf("RUNNING on %s: %+v", status, res)
+		}
+		after := readEnrichment(t, db, id)
+		if after.Status != status || after.TransitionID != "t-seed" || after.Chains != before.Chains || !after.UpdatedAt.Equal(before.UpdatedAt) {
+			t.Fatalf("RUNNING on %s changed the row: %+v", status, after)
+		}
+	}
+}
+
+// Design §5.9 (soft-deleted row gives rejected), §5.8: RUNNING for a soft-deleted enrichment or a foreign scan, user or
+// family is rejected and writes nothing.
+func TestApplyEnrichmentTransition_RunningRejections(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	deletedScan := seedScan(t, db, user, scan.StateSUCCESS)
+	scanID := seedScan(t, db, user, scan.StateSUCCESS)
+
+	deleted := seedEnrichment(t, db, deletedScan, user, domain.EnrichmentStatusPending)
+	if err := db.Where("enrichment_id = ?", deleted).Delete(&domain.ScanEnrichmentEntity{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if res := Apply(db, deletedScan, deleted, runningCmd(user, "t-d")); res.Outcome != wallettransition.OutcomeRejected {
+		t.Fatalf("soft-deleted: %+v", res)
+	}
+	var raw domain.ScanEnrichmentEntity
+	if err := db.Unscoped().Where("enrichment_id = ?", deleted).First(&raw).Error; err != nil || raw.Status != domain.EnrichmentStatusPending {
+		t.Fatalf("soft-deleted row written: %+v err %v", raw, err)
+	}
+
+	id := seedEnrichment(t, db, scanID, user, domain.EnrichmentStatusPending)
+	otherScan := seedScan(t, db, user, scan.StateSUCCESS)
+	otherUser := uuid.New()
+	foreignUserScan := seedScan(t, db, otherUser, scan.StateSUCCESS)
+	wrongFamily := runningCmd(user, "t-f")
+	wrongFamily.Family = "deployer"
+	cases := map[string]struct {
+		scanID uuid.UUID
+		cmd    Command
+	}{
+		"foreign scan":      {otherScan, runningCmd(user, "t-1")},
+		"foreign user":      {scanID, runningCmd(otherUser, "t-2")},
+		"user not the scan": {foreignUserScan, runningCmd(user, "t-3")},
+		"foreign family":    {scanID, wrongFamily},
+	}
+	for name, c := range cases {
+		res := Apply(db, c.scanID, id, c.cmd)
+		if res.Outcome != wallettransition.OutcomeRejected {
+			t.Fatalf("%s: %+v", name, res)
+		}
+		if row := readEnrichment(t, db, id); row.Status != domain.EnrichmentStatusPending || row.TransitionID != "t-seed" {
+			t.Fatalf("%s changed the row: %+v", name, row)
 		}
 	}
 }

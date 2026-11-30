@@ -266,10 +266,16 @@ func TestApplyEnrichmentTransition_OutOfOrderAndDuplicates(t *testing.T) {
 	code, got = postEnrichment(t, url, user, pendingEnrichmentBody("t-2", user, nil))
 	assertEnrichmentOutcome(t, "second id", code, got, "rejected", "PENDING")
 
-	// Until OC-P43, any other command on an existing row is rejected.
-	done := pendingEnrichmentBody("t-3", user, func(b map[string]any) { b["target_state"] = "RUNNING"; delete(b, "result") })
-	code, got = postEnrichment(t, url, user, done)
-	assertEnrichmentOutcome(t, "running on existing", code, got, "rejected", "PENDING")
+	// OC-P43a: RUNNING on the PENDING row applies; a replay, another id, and a late PENDING are classified.
+	running := func(id string) map[string]any {
+		return pendingEnrichmentBody(id, user, func(b map[string]any) { b["target_state"] = "RUNNING"; delete(b, "result") })
+	}
+	code, got = postEnrichment(t, url, user, running("t-3"))
+	assertEnrichmentOutcome(t, "running on existing", code, got, "applied", "RUNNING")
+	code, got = postEnrichment(t, url, user, running("t-3"))
+	assertEnrichmentOutcome(t, "running replay", code, got, "already_applied", "RUNNING")
+	code, got = postEnrichment(t, url, user, running("t-3b"))
+	assertEnrichmentOutcome(t, "running again", code, got, "already_running", "RUNNING")
 
 	// A (scan_id, family) conflict under another enrichment_id is rejected and writes nothing.
 	code, got = postEnrichment(t, enrichmentURL(ts.URL, scanID.String(), uuid.NewString()), user, pendingEnrichmentBody("t-4", user, nil))
@@ -278,7 +284,7 @@ func TestApplyEnrichmentTransition_OutOfOrderAndDuplicates(t *testing.T) {
 	// A row of another scan or user under the same enrichment_id is rejected.
 	otherScan := seedSuccessScan(t, db, user, scan.StateSUCCESS)
 	code, got = postEnrichment(t, enrichmentURL(ts.URL, otherScan.String(), enrichmentID.String()), user, pendingEnrichmentBody("t-1", user, nil))
-	assertEnrichmentOutcome(t, "foreign enrichment_id", code, got, "rejected", "PENDING")
+	assertEnrichmentOutcome(t, "foreign enrichment_id", code, got, "rejected", "RUNNING")
 
 	for status, outcome := range map[string]string{"RUNNING": "already_running", "DONE": "already_terminal", "ERROR": "already_terminal"} {
 		sid := seedSuccessScan(t, db, user, scan.StateSUCCESS)
