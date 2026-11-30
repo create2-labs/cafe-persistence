@@ -15,14 +15,14 @@ import (
 const quotaNone = "none"
 
 type enrichmentTransitionBody struct {
-	TransitionID string                                         `json:"transition_id"`
-	UserID       string                                         `json:"user_id"`
-	Family       string                                         `json:"family"`
-	SourceStates []string                                       `json:"source_states"`
-	TargetState  string                                         `json:"target_state"`
-	QuotaAction  string                                         `json:"quota_action"`
+	TransitionID string                                           `json:"transition_id"`
+	UserID       string                                           `json:"user_id"`
+	Family       string                                           `json:"family"`
+	SourceStates []string                                         `json:"source_states"`
+	TargetState  string                                           `json:"target_state"`
+	QuotaAction  string                                           `json:"quota_action"`
 	Result       *enrichmenttransition.EnrichmentTransitionResult `json:"result,omitempty"`
-	Error        *string                                        `json:"error,omitempty"`
+	Error        *string                                          `json:"error,omitempty"`
 }
 
 type enrichmentTransitionResponse struct {
@@ -62,22 +62,17 @@ func (h *Handler) ApplyEnrichmentTransition(w http.ResponseWriter, r *http.Reque
 }
 
 // enrichmentCommand validates the field rules of design §5.8. A false result is a rejection with no write.
-// Only the PENDING and RUNNING targets are served until OC-P42d.
 func enrichmentCommand(headerUser uuid.UUID, body *enrichmentTransitionBody) (enrichmenttransition.Command, bool) {
 	userID, err := uuid.Parse(strings.TrimSpace(body.UserID))
 	if err != nil || userID != headerUser {
 		return enrichmenttransition.Command{}, false
 	}
-	servedTarget := body.TargetState == domain.EnrichmentStatusPending || body.TargetState == domain.EnrichmentStatusRunning
-	if !servedTarget || strings.TrimSpace(body.TransitionID) == "" || body.Family != domain.EnrichmentFamilyHistory ||
-		body.QuotaAction != quotaNone || body.Error != nil || !slices.Equal(body.SourceStates, []string{domain.EnrichmentStatusPending}) {
+	if strings.TrimSpace(body.TransitionID) == "" || body.Family != domain.EnrichmentFamilyHistory ||
+		body.QuotaAction != quotaNone || !sourcesValid(body.TargetState, body.SourceStates) {
 		return enrichmenttransition.Command{}, false
 	}
-	if body.TargetState == domain.EnrichmentStatusRunning {
-		if body.Result != nil {
-			return enrichmenttransition.Command{}, false
-		}
-	} else if !pendingResultValid(body.Result) {
+	errText, ok := errorAndResultValid(body)
+	if !ok {
 		return enrichmenttransition.Command{}, false
 	}
 	return enrichmenttransition.Command{
@@ -88,32 +83,101 @@ func enrichmentCommand(headerUser uuid.UUID, body *enrichmentTransitionBody) (en
 		TargetState:  body.TargetState,
 		QuotaAction:  body.QuotaAction,
 		Result:       body.Result,
+		Error:        errText,
 	}, true
 }
 
-// pendingResultValid applies the result, chain, and address-level rules of a PENDING target (design §5.8).
-func pendingResultValid(r *enrichmenttransition.EnrichmentTransitionResult) bool {
-	if r == nil || len(r.Chains) == 0 || len(r.RelatedAddresses) != 0 || r.PublicKey != "" || r.TransactionHash != "" ||
-		r.ExposedNetwork != "" || r.PublicKeyRecovery != "" {
+// sourcesValid applies the source_states rule of the target (design §5.8): DONE and ERROR are never a source.
+func sourcesValid(target string, sources []string) bool {
+	switch target {
+	case domain.EnrichmentStatusPending, domain.EnrichmentStatusRunning:
+		return slices.Equal(sources, []string{domain.EnrichmentStatusPending})
+	case domain.EnrichmentStatusDone, domain.EnrichmentStatusError:
+		seen := make(map[string]bool, 2)
+		for _, s := range sources {
+			if (s != domain.EnrichmentStatusPending && s != domain.EnrichmentStatusRunning) || seen[s] {
+				return false
+			}
+			seen[s] = true
+		}
+		return len(sources) > 0
+	default:
+		return false
+	}
+}
+
+// errorAndResultValid applies the error and result presence rules of the target once, and returns the trimmed
+// error text (design §5.8): ERROR requires a non-empty error and takes an optional result, RUNNING takes neither,
+// PENDING and DONE require a result and no error.
+func errorAndResultValid(body *enrichmentTransitionBody) (string, bool) {
+	r := body.Result
+	switch body.TargetState {
+	case domain.EnrichmentStatusRunning:
+		return "", body.Error == nil && r == nil
+	case domain.EnrichmentStatusError:
+		if body.Error == nil {
+			return "", false
+		}
+		text := strings.TrimSpace(*body.Error)
+		return text, text != "" && (r == nil || chainsValid(body.TargetState, r))
+	default:
+		return "", body.Error == nil && r != nil && chainsValid(body.TargetState, r)
+	}
+}
+
+// chainsValid applies the chain rules and the address-level rules for a target that carries a result.
+func chainsValid(target string, r *enrichmenttransition.EnrichmentTransitionResult) bool {
+	if len(r.Chains) == 0 || len(r.RelatedAddresses) != 0 {
+		return false
+	}
+	if target == domain.EnrichmentStatusDone {
+		if !recoveryValid(r) {
+			return false
+		}
+	} else if r.PublicKey != "" || r.TransactionHash != "" || r.ExposedNetwork != "" || r.PublicKeyRecovery != "" {
 		return false
 	}
 	seen := make(map[int64]bool, len(r.Chains))
 	pending := false
 	for _, c := range r.Chains {
-		if c.ChainID <= 0 || seen[c.ChainID] || c.TransactionHash != "" || c.Deployer != "" || c.CreationTxHash != "" {
+		if c.ChainID <= 0 || seen[c.ChainID] || c.Deployer != "" || c.CreationTxHash != "" {
 			return false
 		}
 		seen[c.ChainID] = true
-		switch c.Outcome {
-		case domain.EnrichmentOutcomePending:
-			pending = true
-		case domain.EnrichmentOutcomeNotObserved, domain.EnrichmentOutcomeError:
-		default:
+		if !chainOutcomeAllowed(target, c.Outcome) || (c.Code != "") != (c.Outcome == domain.EnrichmentOutcomeError) ||
+			(c.TransactionHash != "") != (c.Outcome == domain.EnrichmentOutcomeObserved) {
 			return false
 		}
-		if (c.Code != "") != (c.Outcome == domain.EnrichmentOutcomeError) {
-			return false
-		}
+		pending = pending || c.Outcome == domain.EnrichmentOutcomePending
 	}
-	return pending
+	return pending || target != domain.EnrichmentStatusPending
+}
+
+func chainOutcomeAllowed(target, outcome string) bool {
+	switch outcome {
+	case domain.EnrichmentOutcomeError:
+		return true
+	case domain.EnrichmentOutcomePending:
+		return target == domain.EnrichmentStatusPending
+	case domain.EnrichmentOutcomeObserved:
+		return target == domain.EnrichmentStatusDone
+	case domain.EnrichmentOutcomeNotObserved:
+		return target != domain.EnrichmentStatusError
+	default:
+		return false
+	}
+}
+
+// recoveryValid applies the DONE address-level rules: recovered or unresolved, never not_required.
+func recoveryValid(r *enrichmenttransition.EnrichmentTransitionResult) bool {
+	set := r.PublicKey != "" && r.TransactionHash != "" && r.ExposedNetwork != ""
+	none := r.PublicKey == "" && r.TransactionHash == "" && r.ExposedNetwork == ""
+	switch domain.PublicKeyRecovery(r.PublicKeyRecovery) {
+	case domain.PublicKeyRecoveryRecovered:
+		return set
+	case domain.PublicKeyRecoveryUnresolved:
+		return none
+	default:
+		return false
+	}
 }

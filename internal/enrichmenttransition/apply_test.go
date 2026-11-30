@@ -249,3 +249,115 @@ func TestApplyEnrichmentTransition_InsertConflictWithoutVisibleRowIsRejected(t *
 		}
 	})
 }
+
+func doneCmd(user uuid.UUID, transitionID string, chains ...domain.EnrichmentChain) Command {
+	c := pendingCmd(user, transitionID)
+	c.TargetState = domain.EnrichmentStatusDone
+	c.Result = &EnrichmentTransitionResult{Chains: chains, PublicKeyRecovery: "unresolved"}
+	return c
+}
+
+func seedEnrichment(t *testing.T, db *gorm.DB, scanID, user uuid.UUID, status string) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	row := domain.ScanEnrichmentEntity{
+		EnrichmentID: id, ScanID: scanID, Family: domain.EnrichmentFamilyHistory, UserID: user, Status: status,
+		Chains: `[{"chain_id":1,"outcome":"not_observed"}]`, TransitionID: "t-seed",
+	}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// CA4.3, CA4.7, CA4.9: DONE on a missing row creates it, keeps body order, and replays as already_applied.
+func TestApplyEnrichmentTransition_CreatesMissingDoneUnresolvedAndReplays(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID, id := seedScan(t, db, user, scan.StateSUCCESS), uuid.New()
+	cmd := doneCmd(user, "t-d",
+		domain.EnrichmentChain{ChainID: 10, Outcome: domain.EnrichmentOutcomeNotObserved},
+		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"})
+
+	res := Apply(db, scanID, id, cmd)
+	if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
+		t.Fatalf("result %+v", res)
+	}
+	var row domain.ScanEnrichmentEntity
+	if err := db.Where("enrichment_id = ?", id).First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	chains, err := row.DecodeChains()
+	if err != nil || len(chains) != 2 || chains[0].ChainID != 10 || row.TransitionID != "t-d" || row.Error != "" {
+		t.Fatalf("row %+v chains %+v err %v", row, chains, err)
+	}
+	var s domain.ScanResultEntity
+	if err := db.Where("id = ?", scanID).First(&s).Error; err != nil {
+		t.Fatal(err)
+	}
+	if s.PublicKey != "" || s.TransactionHash != "" || s.ExposedNetwork != "" || string(s.PublicKeyRecovery) != "unresolved" {
+		t.Fatalf("history columns %+v", s)
+	}
+	res = Apply(db, scanID, id, cmd)
+	if res.Outcome != wallettransition.OutcomeAlreadyApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
+		t.Fatalf("replay %+v", res)
+	}
+}
+
+// Design §5.8, Missing-row rules: a DONE without a chain observed or not_observed is rejected before the insert; with only
+// not_observed chains it is created.
+func TestApplyEnrichmentTransition_MissingDoneNeedsObservedOrNotObservedChain(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID := seedScan(t, db, user, scan.StateSUCCESS)
+	allError := doneCmd(user, "t-e", domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"})
+	res := Apply(db, scanID, uuid.New(), allError)
+	if res.Outcome != wallettransition.OutcomeRejected || res.Status != nil || countEnrichments(t, db, scanID) != 0 {
+		t.Fatalf("all-error DONE: %+v", res)
+	}
+	var s domain.ScanResultEntity
+	if err := db.Where("id = ?", scanID).First(&s).Error; err != nil || s.PublicKeyRecovery != "" {
+		t.Fatalf("history columns written: %+v err %v", s, err)
+	}
+	ok := doneCmd(user, "t-n", domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeNotObserved})
+	if res := Apply(db, scanID, uuid.New(), ok); res.Outcome != wallettransition.OutcomeApplied {
+		t.Fatalf("not_observed DONE: %+v", res)
+	}
+}
+
+// Design §5.8, Existing enrichment: until OC-P43, DONE, ERROR, RUNNING are rejected with the stored status (an all-error DONE
+// included, row unchanged); another id with target PENDING on a terminal row is already_terminal.
+func TestApplyEnrichmentTransition_ExistingRowUntilOCP43(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	errChain := domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "nonce_unread"}
+	for _, status := range []string{domain.EnrichmentStatusPending, domain.EnrichmentStatusDone, domain.EnrichmentStatusError} {
+		cmds := map[string]Command{"DONE all error": doneCmd(user, "t-new", errChain)}
+		e := doneCmd(user, "t-new", errChain)
+		e.TargetState, e.Error = domain.EnrichmentStatusError, "boom"
+		cmds["ERROR"] = e
+		r := doneCmd(user, "t-new")
+		r.TargetState, r.Result = domain.EnrichmentStatusRunning, nil
+		cmds["RUNNING"] = r
+		for name, cmd := range cmds {
+			sid := seedScan(t, db, user, scan.StateSUCCESS)
+			id := seedEnrichment(t, db, sid, user, status)
+			res := Apply(db, sid, id, cmd)
+			if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != status {
+				t.Fatalf("%s on %s: %+v", name, status, res)
+			}
+			var row domain.ScanEnrichmentEntity
+			if err := db.Where("enrichment_id = ?", id).First(&row).Error; err != nil || row.Status != status || row.TransitionID != "t-seed" {
+				t.Fatalf("%s on %s changed the row: %+v", name, status, row)
+			}
+		}
+	}
+	for _, status := range []string{domain.EnrichmentStatusDone, domain.EnrichmentStatusError} {
+		sid := seedScan(t, db, user, scan.StateSUCCESS)
+		id := seedEnrichment(t, db, sid, user, status)
+		res := Apply(db, sid, id, pendingCmd(user, "t-late"))
+		if res.Outcome != wallettransition.OutcomeAlreadyTerminal || res.Status == nil || *res.Status != status {
+			t.Fatalf("PENDING on %s: %+v", status, res)
+		}
+	}
+}

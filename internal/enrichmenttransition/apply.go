@@ -115,6 +115,9 @@ func applyMissing(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Res
 	if cmd.TargetState == domain.EnrichmentStatusRunning || !contains(cmd.SourceStates, domain.EnrichmentStatusPending) || cmd.Result == nil {
 		return rejected(nil), nil
 	}
+	if cmd.TargetState == domain.EnrichmentStatusDone && !hasObservation(cmd.Result.Chains) {
+		return rejected(nil), nil
+	}
 	chains, err := json.Marshal(nonNil(cmd.Result.Chains))
 	if err != nil {
 		return Result{}, fmt.Errorf("encode chains: %w", err)
@@ -188,6 +191,16 @@ func writeHistoryColumns(tx *gorm.DB, scanID uuid.UUID, r *EnrichmentTransitionR
 		return errNoHistoryRow
 	}
 	return nil
+}
+
+// hasObservation reports whether a chain is observed or not_observed (ADR §4.2: a DONE is never all error).
+func hasObservation(chains []domain.EnrichmentChain) bool {
+	for _, c := range chains {
+		if c.Outcome == domain.EnrichmentOutcomeObserved || c.Outcome == domain.EnrichmentOutcomeNotObserved {
+			return true
+		}
+	}
+	return false
 }
 
 func rejected(status *string) Result {
