@@ -303,3 +303,200 @@ func TestApplyEnrichmentTransition_OutOfOrderAndDuplicates(t *testing.T) {
 		t.Fatalf("scan has %d enrichment rows, want 1", n)
 	}
 }
+
+func doneRecovery(extra map[string]any) map[string]any {
+	r := map[string]any{
+		"chains":              []map[string]any{{"chain_id": 1, "outcome": "observed", "transaction_hash": "0x01"}, {"chain_id": 10, "outcome": "not_observed"}},
+		"public_key_recovery": "recovered", "public_key": "04ab", "transaction_hash": "0x01", "exposed_network": "ethereum",
+	}
+	for k, v := range extra {
+		if v == nil {
+			delete(r, k)
+		} else {
+			r[k] = v
+		}
+	}
+	return r
+}
+
+func errorChains() []map[string]any {
+	return []map[string]any{{"chain_id": 1, "outcome": "error", "code": "nonce_unread"}}
+}
+
+// terminalBody builds a valid DONE (recovered) or ERROR body; mutate edits it per case.
+func terminalBody(target string, user uuid.UUID, mutate func(map[string]any)) map[string]any {
+	b := pendingEnrichmentBody("t-term", user, func(b map[string]any) {
+		b["target_state"] = target
+		if target == "DONE" {
+			b["result"] = doneRecovery(nil)
+		} else {
+			b["result"] = map[string]any{"chains": errorChains()}
+			b["error"] = " abandoned "
+		}
+	})
+	if mutate != nil {
+		mutate(b)
+	}
+	return b
+}
+
+func setResult(extra map[string]any) func(map[string]any) {
+	return func(b map[string]any) {
+		r := b["result"].(map[string]any)
+		for k, v := range extra {
+			r[k] = v
+		}
+	}
+}
+
+// CA4.3, CA4.7, CA4.8, CA4.9, design §5.8: DONE and ERROR are served with the complete rules; each violation is rejected, no write.
+func TestApplyEnrichmentTransition_DoneAndErrorRules(t *testing.T) {
+	db := setupScanAPITestDB(t)
+	ts := startEnrichmentAPI(t, db)
+	defer ts.Close()
+	user := uuid.New()
+	scanID := seedSuccessScan(t, db, user, scan.StateSUCCESS)
+	post := func(b map[string]any) map[string]any {
+		_, got := postEnrichment(t, enrichmentURL(ts.URL, scanID.String(), uuid.NewString()), user, b)
+		return got
+	}
+	type named struct {
+		name string
+		body map[string]any
+	}
+	// Accepted by the handler and applied on a missing row.
+	valid := []named{
+		{"DONE recovered", terminalBody("DONE", user, nil)},
+		{"DONE unresolved", terminalBody("DONE", user, func(b map[string]any) {
+			b["result"] = doneRecovery(map[string]any{"public_key_recovery": "unresolved", "public_key": nil, "transaction_hash": nil, "exposed_network": nil})
+		})},
+		{"DONE both sources", terminalBody("DONE", user, func(b map[string]any) { b["source_states"] = []string{"PENDING", "RUNNING"} })},
+		{"ERROR", terminalBody("ERROR", user, nil)},
+	}
+	// Accepted by the handler, rejected by Apply on a missing row (design §5.8, Missing-row rules).
+	missingRowRejected := []named{
+		{"DONE all error", terminalBody("DONE", user, func(b map[string]any) { b["result"] = doneRecovery(map[string]any{"chains": errorChains()}) })},
+		{"DONE from RUNNING", terminalBody("DONE", user, func(b map[string]any) { b["source_states"] = []string{"RUNNING"} })},
+		{"ERROR from RUNNING", terminalBody("ERROR", user, func(b map[string]any) { b["source_states"] = []string{"RUNNING"} })},
+		{"ERROR no result", terminalBody("ERROR", user, func(b map[string]any) { delete(b, "result") })},
+	}
+	for _, c := range valid {
+		if got := post(c.body); got["outcome"] != "applied" {
+			t.Fatalf("%s: %#v, want applied", c.name, got)
+		}
+		// remove the created row so the (scan, family) key is free for the next case
+		if err := db.Unscoped().Where("scan_id = ?", scanID).Delete(&domain.ScanEnrichmentEntity{}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range missingRowRejected {
+		if got := post(c.body); got["outcome"] != "rejected" || got["status"] != nil || len(enrichmentRows(t, db, scanID)) != 0 {
+			t.Fatalf("%s: %#v, want rejected without status and no row", c.name, got)
+		}
+	}
+
+	type bad struct {
+		target string
+		mut    func(map[string]any)
+	}
+	notObs := []map[string]any{{"chain_id": 1, "outcome": "not_observed"}}
+	cases := map[string]bad{
+		"DONE empty sources":      {"DONE", func(b map[string]any) { b["source_states"] = []string{} }},
+		"DONE duplicate sources":  {"DONE", func(b map[string]any) { b["source_states"] = []string{"PENDING", "PENDING"} }},
+		"DONE from DONE":          {"DONE", func(b map[string]any) { b["source_states"] = []string{"DONE"} }},
+		"ERROR from ERROR":        {"ERROR", func(b map[string]any) { b["source_states"] = []string{"PENDING", "ERROR"} }},
+		"PENDING from RUNNING":    {"PENDING", func(b map[string]any) { b["source_states"] = []string{"RUNNING"} }},
+		"RUNNING two sources":     {"RUNNING", func(b map[string]any) { delete(b, "result"); b["source_states"] = []string{"PENDING", "RUNNING"} }},
+		"ERROR blank error":       {"ERROR", func(b map[string]any) { b["error"] = "   " }},
+		"ERROR no error":          {"ERROR", func(b map[string]any) { delete(b, "error") }},
+		"DONE with error":         {"DONE", func(b map[string]any) { b["error"] = "x" }},
+		"RUNNING with error":      {"RUNNING", func(b map[string]any) { delete(b, "result"); b["error"] = "x" }},
+		"RUNNING with result":     {"RUNNING", func(b map[string]any) {}},
+		"DONE no result":          {"DONE", func(b map[string]any) { delete(b, "result") }},
+		"DONE empty chains":       {"DONE", setResult(map[string]any{"chains": []map[string]any{}})},
+		"DONE chain_id zero":      {"DONE", setResult(map[string]any{"chains": []map[string]any{{"chain_id": 0, "outcome": "not_observed"}}})},
+		"DONE duplicate chain":    {"DONE", setResult(map[string]any{"chains": []map[string]any{{"chain_id": 1, "outcome": "not_observed"}, {"chain_id": 1, "outcome": "not_observed"}}})},
+		"DONE pending chain":      {"DONE", setResult(map[string]any{"chains": []map[string]any{{"chain_id": 1, "outcome": "pending"}}})},
+		"DONE error without code": {"DONE", setResult(map[string]any{"chains": []map[string]any{{"chain_id": 1, "outcome": "error"}}})},
+		"DONE code on observed":   {"DONE", setResult(map[string]any{"chains": []map[string]any{{"chain_id": 1, "outcome": "observed", "transaction_hash": "0x01", "code": "x"}}})},
+		"DONE observed no hash":   {"DONE", setResult(map[string]any{"chains": []map[string]any{{"chain_id": 1, "outcome": "observed"}}})},
+		"DONE hash on not_obs":    {"DONE", setResult(map[string]any{"chains": []map[string]any{{"chain_id": 1, "outcome": "not_observed", "transaction_hash": "0x01"}}})},
+		"DONE deployer":           {"DONE", setResult(map[string]any{"chains": []map[string]any{{"chain_id": 1, "outcome": "not_observed", "deployer": "0xd"}}})},
+		"DONE creation_tx_hash":   {"DONE", setResult(map[string]any{"chains": []map[string]any{{"chain_id": 1, "outcome": "not_observed", "creation_tx_hash": "0xc"}}})},
+		"ERROR not_observed":      {"ERROR", setResult(map[string]any{"chains": notObs})},
+		"ERROR empty chains":      {"ERROR", setResult(map[string]any{"chains": []map[string]any{}})},
+		"DONE not_required":       {"DONE", setResult(map[string]any{"public_key_recovery": "not_required"})},
+		"DONE no recovery":        {"DONE", setResult(map[string]any{"public_key_recovery": ""})},
+		"recovered no key":        {"DONE", setResult(map[string]any{"public_key": ""})},
+		"recovered no hash":       {"DONE", setResult(map[string]any{"transaction_hash": ""})},
+		"recovered no network":    {"DONE", setResult(map[string]any{"exposed_network": ""})},
+		"unresolved with key":     {"DONE", setResult(map[string]any{"public_key_recovery": "unresolved", "transaction_hash": "", "exposed_network": ""})},
+		"unresolved with network": {"DONE", setResult(map[string]any{"public_key_recovery": "unresolved", "public_key": "", "transaction_hash": "", "exposed_network": "ethereum"})},
+		"DONE related":            {"DONE", setResult(map[string]any{"related_addresses": []map[string]any{{"address": "0x01"}}})},
+		"ERROR recovery":          {"ERROR", setResult(map[string]any{"public_key_recovery": "unresolved"})},
+		"ERROR public_key":        {"ERROR", setResult(map[string]any{"public_key": "04"})},
+		"ERROR transaction_hash":  {"ERROR", setResult(map[string]any{"transaction_hash": "0x01"})},
+		"ERROR exposed_network":   {"ERROR", setResult(map[string]any{"exposed_network": "ethereum"})},
+		"ERROR related":           {"ERROR", setResult(map[string]any{"related_addresses": []map[string]any{{"address": "0x01"}}})},
+		"PENDING public_key":      {"PENDING", setResult(map[string]any{"public_key": "04"})},
+		"PENDING related":         {"PENDING", setResult(map[string]any{"related_addresses": []map[string]any{{"address": "0x01"}}})},
+	}
+	for name, c := range cases {
+		b := terminalBody("DONE", user, nil)
+		switch c.target {
+		case "ERROR":
+			b = terminalBody("ERROR", user, nil)
+		case "PENDING":
+			b = pendingEnrichmentBody("t-term", user, nil)
+		case "RUNNING":
+			b = pendingEnrichmentBody("t-term", user, func(b map[string]any) { b["target_state"] = "RUNNING" })
+		}
+		c.mut(b)
+		if got := post(b); got["outcome"] != "rejected" || got["status"] != nil {
+			t.Fatalf("%s: %#v, want rejected without status", name, got)
+		}
+		if n := len(enrichmentRows(t, db, scanID)); n != 0 {
+			t.Fatalf("%s: wrote a row", name)
+		}
+	}
+}
+
+// Design §5.8, error field: Command.Error comes only from ERROR bodies and is trimmed. PENDING and RUNNING targets
+// reject a non-nil error (checked above); the Command reaching Apply is asserted here.
+func TestEnrichmentCommand_ErrorFieldReachesCommandTrimmed(t *testing.T) {
+	user := uuid.New()
+	decode := func(b map[string]any) *enrichmentTransitionBody {
+		raw, _ := json.Marshal(b)
+		var body enrichmentTransitionBody
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		return &body
+	}
+	cmd, ok := enrichmentCommand(user, decode(terminalBody("ERROR", user, nil)))
+	if !ok || cmd.Error != "abandoned" || cmd.TargetState != "ERROR" || len(cmd.Result.Chains) != 1 {
+		t.Fatalf("ERROR: ok %v cmd %+v", ok, cmd)
+	}
+	cmd, ok = enrichmentCommand(user, decode(terminalBody("ERROR", user, func(b map[string]any) { delete(b, "result") })))
+	if !ok || cmd.Result != nil || cmd.Error != "abandoned" {
+		t.Fatalf("ERROR without result: ok %v cmd %+v", ok, cmd)
+	}
+	for _, body := range []map[string]any{terminalBody("DONE", user, nil), pendingEnrichmentBody("t", user, nil)} {
+		cmd, ok = enrichmentCommand(user, decode(body))
+		if !ok || cmd.Error != "" {
+			t.Fatalf("%v: ok %v error %q", body["target_state"], ok, cmd.Error)
+		}
+	}
+	for _, target := range []string{"DONE", "ERROR"} {
+		cmd, ok = enrichmentCommand(user, decode(terminalBody(target, user, func(b map[string]any) { b["source_states"] = []string{"RUNNING"} })))
+		if !ok || len(cmd.SourceStates) != 1 || cmd.SourceStates[0] != "RUNNING" {
+			t.Fatalf("%s from RUNNING: ok %v sources %v", target, ok, cmd.SourceStates)
+		}
+	}
+	for _, target := range []string{"PENDING", "RUNNING", "DONE"} {
+		b := terminalBody("DONE", user, func(b map[string]any) { b["target_state"] = target; b["error"] = "x" })
+		if _, ok := enrichmentCommand(user, decode(b)); ok {
+			t.Fatalf("%s accepted a non-nil error", target)
+		}
+	}
+}
