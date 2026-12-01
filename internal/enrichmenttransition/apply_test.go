@@ -1,7 +1,9 @@
 package enrichmenttransition
 
 import (
+	"bytes"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +12,8 @@ import (
 	"cafe-persistence/pkg/scan"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -327,9 +331,10 @@ func TestApplyEnrichmentTransition_MissingDoneNeedsObservedOrNotObservedChain(t 
 	}
 }
 
-// Design §5.8, Existing enrichment: until OC-P43b, DONE and ERROR are rejected with the stored status (an all-error DONE
-// included, row unchanged); another id with target PENDING on a terminal row is already_terminal.
-func TestApplyEnrichmentTransition_ExistingRowUntilOCP43b(t *testing.T) {
+// Design §5.8, Existing enrichment: until OC-P43c, ERROR is rejected with the stored status (row unchanged); an
+// all-error DONE is rejected on a PENDING row (no observation after the merge) and already_terminal on a terminal row
+// (classification precedes the merge, design §5.12); another id with target PENDING on a terminal row is already_terminal.
+func TestApplyEnrichmentTransition_ExistingRowUntilOCP43c(t *testing.T) {
 	db := openDB(t)
 	user := uuid.New()
 	errChain := domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "nonce_unread"}
@@ -342,8 +347,12 @@ func TestApplyEnrichmentTransition_ExistingRowUntilOCP43b(t *testing.T) {
 			sid := seedScan(t, db, user, scan.StateSUCCESS)
 			id := seedEnrichment(t, db, sid, user, status)
 			res := Apply(db, sid, id, cmd)
-			if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != status {
-				t.Fatalf("%s on %s: %+v", name, status, res)
+			want := wallettransition.OutcomeRejected
+			if name == "DONE all error" && status != domain.EnrichmentStatusPending {
+				want = wallettransition.OutcomeAlreadyTerminal
+			}
+			if res.Outcome != want || res.Status == nil || *res.Status != status {
+				t.Fatalf("%s on %s: %+v, want %s", name, status, res, want)
 			}
 			var row domain.ScanEnrichmentEntity
 			if err := db.Where("enrichment_id = ?", id).First(&row).Error; err != nil || row.Status != status || row.TransitionID != "t-seed" {
@@ -480,5 +489,262 @@ func TestApplyEnrichmentTransition_RunningRejections(t *testing.T) {
 		if row := readEnrichment(t, db, id); row.Status != domain.EnrichmentStatusPending || row.TransitionID != "t-seed" {
 			t.Fatalf("%s changed the row: %+v", name, row)
 		}
+	}
+}
+
+func seedChainsEnrichment(t *testing.T, db *gorm.DB, scanID, user uuid.UUID, status, chains string) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	row := domain.ScanEnrichmentEntity{
+		EnrichmentID: id, ScanID: scanID, Family: domain.EnrichmentFamilyHistory, UserID: user, Status: status,
+		Chains: chains, TransitionID: "t-seed",
+	}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func readScan(t *testing.T, db *gorm.DB, id uuid.UUID) domain.ScanResultEntity {
+	t.Helper()
+	var s domain.ScanResultEntity
+	if err := db.Where("id = ?", id).First(&s).Error; err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+const openChains = `[{"chain_id":1,"outcome":"pending"},{"chain_id":10,"outcome":"not_observed"},{"chain_id":137,"outcome":"pending"}]`
+
+// CA4.3, CA4.2, design §5.9 (Chain merge, Write, History columns): DONE on a PENDING row merges the pending chains in
+// the stored order, sets status, error and transition_id, and writes the four history columns.
+func TestApplyEnrichmentTransition_DoneMergesPendingChainsAndWritesHistory(t *testing.T) {
+	for _, source := range []string{domain.EnrichmentStatusPending, domain.EnrichmentStatusRunning} {
+		db := openDB(t)
+		user := uuid.New()
+		scanID := seedScan(t, db, user, scan.StateSUCCESS)
+		id := seedChainsEnrichment(t, db, scanID, user, source, openChains)
+		cmd := doneCmd(user, "t-done",
+			domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeObserved, TransactionHash: "0xaaa"},
+			domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeNotObserved})
+		cmd.SourceStates = []string{source}
+		cmd.Result.PublicKey, cmd.Result.TransactionHash, cmd.Result.ExposedNetwork = "04abcd", "0xaaa", "polygon"
+		cmd.Result.PublicKeyRecovery = "recovered"
+
+		res := Apply(db, scanID, id, cmd)
+		if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
+			t.Fatalf("from %s: %+v", source, res)
+		}
+		row := readEnrichment(t, db, id)
+		chains, err := row.DecodeChains()
+		want := []domain.EnrichmentChain{
+			{ChainID: 1, Outcome: domain.EnrichmentOutcomeNotObserved},
+			{ChainID: 10, Outcome: domain.EnrichmentOutcomeNotObserved},
+			{ChainID: 137, Outcome: domain.EnrichmentOutcomeObserved, TransactionHash: "0xaaa"},
+		}
+		if err != nil || !reflect.DeepEqual(chains, want) {
+			t.Fatalf("from %s: chains %+v err %v, want %+v (stored order)", source, chains, err, want)
+		}
+		if row.Status != domain.EnrichmentStatusDone || row.Error != "" || row.TransitionID != "t-done" {
+			t.Fatalf("from %s: row %+v", source, row)
+		}
+		s := readScan(t, db, scanID)
+		if s.PublicKey != "04abcd" || s.TransactionHash != "0xaaa" || s.ExposedNetwork != "polygon" || string(s.PublicKeyRecovery) != "recovered" {
+			t.Fatalf("from %s: history columns %+v", source, s)
+		}
+	}
+}
+
+// CA5.6, ET6: the four history columns are the only scan_results columns the DONE merge writes.
+func TestApplyEnrichmentTransition_DoneWritesOnlyTheFourHistoryColumns(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID := seedScan(t, db, user, scan.StateSUCCESS)
+	const kept = `[{"chain_id":1}]`
+	if err := db.Model(&domain.ScanResultEntity{}).Where("id = ?", scanID).Updates(map[string]any{
+		"account_type": "eoa", "chains": kept, "unobserved_chain_ids": "[10]", "anomalies": "[]", "risk_score": 0.5,
+		"key_exposed": true, "error": "kept", "transition_id": "t-wallet",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusPending, openChains)
+	before := readScan(t, db, scanID)
+
+	cmd := doneCmd(user, "t-done",
+		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeObserved, TransactionHash: "0xaaa"},
+		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeNotObserved})
+	cmd.Result.PublicKey, cmd.Result.TransactionHash, cmd.Result.ExposedNetwork = "04abcd", "0xaaa", "ethereum"
+	cmd.Result.PublicKeyRecovery = "recovered"
+	if res := Apply(db, scanID, id, cmd); res.Outcome != wallettransition.OutcomeApplied {
+		t.Fatalf("result %+v", res)
+	}
+
+	after := readScan(t, db, scanID)
+	if after.PublicKey != "04abcd" || after.TransactionHash != "0xaaa" || after.ExposedNetwork != "ethereum" || string(after.PublicKeyRecovery) != "recovered" {
+		t.Fatalf("history columns not written: %+v", after)
+	}
+	for _, s := range []*domain.ScanResultEntity{&before, &after} {
+		s.PublicKey, s.TransactionHash, s.ExposedNetwork, s.PublicKeyRecovery = "", "", "", ""
+		s.UpdatedAt = time.Time{}
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("a scan_results column other than the four history columns changed:\nbefore %+v\nafter  %+v", before, after)
+	}
+}
+
+// Design §5.9 (Chain merge): each rejected merge leaves the enrichment row and the history columns unchanged.
+func TestApplyEnrichmentTransition_DoneMergeRejections(t *testing.T) {
+	obs := func(id int64) domain.EnrichmentChain {
+		return domain.EnrichmentChain{ChainID: id, Outcome: domain.EnrichmentOutcomeObserved, TransactionHash: "0xaaa"}
+	}
+	notObs := func(id int64) domain.EnrichmentChain {
+		return domain.EnrichmentChain{ChainID: id, Outcome: domain.EnrichmentOutcomeNotObserved}
+	}
+	errChain := func(id int64) domain.EnrichmentChain {
+		return domain.EnrichmentChain{ChainID: id, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"}
+	}
+	cases := map[string][]domain.EnrichmentChain{
+		"chain not stored":              {obs(1), notObs(137), obs(5)},
+		"chain already not_observed":    {obs(1), notObs(137), notObs(10)},
+		"a chain stays pending":         {obs(1)},
+		"no observed or not_observed":   {errChain(1), errChain(137)},
+		"duplicate chain after a match": {obs(1), obs(1)},
+	}
+	for name, chains := range cases {
+		db := openDB(t)
+		user := uuid.New()
+		scanID := seedScan(t, db, user, scan.StateSUCCESS)
+		stored := openChains
+		if name == "no observed or not_observed" {
+			stored = `[{"chain_id":1,"outcome":"pending"},{"chain_id":137,"outcome":"pending"}]`
+		}
+		id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusPending, stored)
+		beforeRow, beforeScan := readEnrichment(t, db, id), readScan(t, db, scanID)
+
+		res := Apply(db, scanID, id, doneCmd(user, "t-new", chains...))
+		if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != domain.EnrichmentStatusPending {
+			t.Fatalf("%s: %+v, want rejected with the stored status PENDING", name, res)
+		}
+		if got := readEnrichment(t, db, id); !reflect.DeepEqual(got, beforeRow) {
+			t.Fatalf("%s: enrichment row changed: %+v", name, got)
+		}
+		if got := readScan(t, db, scanID); !reflect.DeepEqual(got, beforeScan) {
+			t.Fatalf("%s: scan row changed: %+v", name, got)
+		}
+	}
+}
+
+// Design §5.9 (Write): the update is scoped by status IN source_states. A RUNNING row with source PENDING is not
+// updated; DONE on RUNNING is rejected and nothing is written, history columns included.
+func TestApplyEnrichmentTransition_DoneUpdateIsScopedBySourceStates(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID := seedScan(t, db, user, scan.StateSUCCESS)
+	id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusRunning, openChains)
+	beforeRow, beforeScan := readEnrichment(t, db, id), readScan(t, db, scanID)
+
+	cmd := doneCmd(user, "t-new",
+		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeObserved, TransactionHash: "0xaaa"},
+		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeNotObserved})
+	cmd.Result.PublicKey = "04abcd"
+	res := Apply(db, scanID, id, cmd)
+	if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != domain.EnrichmentStatusRunning {
+		t.Fatalf("result %+v", res)
+	}
+	if got := readEnrichment(t, db, id); !reflect.DeepEqual(got, beforeRow) {
+		t.Fatalf("enrichment row changed: %+v", got)
+	}
+	if got := readScan(t, db, scanID); !reflect.DeepEqual(got, beforeScan) {
+		t.Fatalf("history columns written: %+v", got)
+	}
+}
+
+// Design §5.9 (Write): replaying the DONE transition id is already_applied and does not write again.
+func TestApplyEnrichmentTransition_DoneReplayIsAlreadyApplied(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID := seedScan(t, db, user, scan.StateSUCCESS)
+	id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusPending, openChains)
+	cmd := doneCmd(user, "t-done",
+		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeNotObserved},
+		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeNotObserved})
+	if res := Apply(db, scanID, id, cmd); res.Outcome != wallettransition.OutcomeApplied {
+		t.Fatalf("first: %+v", res)
+	}
+	if res := Apply(db, scanID, id, cmd); res.Outcome != wallettransition.OutcomeAlreadyApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
+		t.Fatalf("replay: %+v", res)
+	}
+}
+
+// Design §5.9 (Unreadable stored chains): a stored row whose chains cannot be decoded, with a DONE command, gives
+// rejected, logs at Error with the enrichment id and the decode error, and writes nothing: the scan_enrichments row and
+// the history columns of scan_results are unchanged.
+func TestApplyEnrichmentTransition_DoneWithUnreadableStoredChainsIsRejected(t *testing.T) {
+	for _, stored := range []string{"not json", "", "null", `{"chain_id":1}`} {
+		db := openDB(t)
+		user := uuid.New()
+		scanID := seedScan(t, db, user, scan.StateSUCCESS)
+		id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusPending, stored)
+		beforeRow, beforeScan := readEnrichment(t, db, id), readScan(t, db, scanID)
+
+		var buf bytes.Buffer
+		prev := log.Logger
+		log.Logger = zerolog.New(&buf)
+		cmd := doneCmd(user, "t-new", domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeNotObserved})
+		cmd.Result.PublicKey = "04abcd"
+		res := Apply(db, scanID, id, cmd)
+		log.Logger = prev
+
+		if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != domain.EnrichmentStatusPending {
+			t.Fatalf("stored %q: %+v, want rejected with the stored status PENDING", stored, res)
+		}
+		if got := readEnrichment(t, db, id); !reflect.DeepEqual(got, beforeRow) {
+			t.Fatalf("stored %q: enrichment row changed: %+v", stored, got)
+		}
+		if got := readScan(t, db, scanID); !reflect.DeepEqual(got, beforeScan) {
+			t.Fatalf("stored %q: history columns written: %+v", stored, got)
+		}
+		logged := buf.String()
+		for _, want := range []string{`"level":"error"`, id.String(), "decode scan_enrichments.chains: invalid JSON array"} {
+			if !strings.Contains(logged, want) {
+				t.Fatalf("stored %q: log %q lacks %q", stored, logged, want)
+			}
+		}
+	}
+}
+
+// Design §5.12: a DONE with another transition id on a terminal row is already_terminal, not rejected by the merge
+// validation; the first merge, its chains and the history columns are kept. Also DONE applies directly from PENDING.
+func TestApplyEnrichmentTransition_DuplicateDoneIsAlreadyTerminalAndKeepsFirstMerge(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID := seedScan(t, db, user, scan.StateSUCCESS)
+	id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusPending, openChains)
+
+	first := doneCmd(user, "t-first",
+		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeObserved, TransactionHash: "0xaaa"},
+		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeNotObserved})
+	first.Result.PublicKey, first.Result.TransactionHash, first.Result.ExposedNetwork = "04abcd", "0xaaa", "ethereum"
+	first.Result.PublicKeyRecovery = "recovered"
+	if res := Apply(db, scanID, id, first); res.Outcome != wallettransition.OutcomeApplied {
+		t.Fatalf("first: %+v", res)
+	}
+	beforeRow, beforeScan := readEnrichment(t, db, id), readScan(t, db, scanID)
+
+	second := doneCmd(user, "t-second",
+		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeNotObserved},
+		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeObserved, TransactionHash: "0xbbb"})
+	second.SourceStates = []string{domain.EnrichmentStatusPending, domain.EnrichmentStatusRunning}
+	second.Result.PublicKey, second.Result.TransactionHash, second.Result.ExposedNetwork = "04ffff", "0xbbb", "polygon"
+	second.Result.PublicKeyRecovery = "recovered"
+	res := Apply(db, scanID, id, second)
+	if res.Outcome != wallettransition.OutcomeAlreadyTerminal || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
+		t.Fatalf("duplicate: %+v", res)
+	}
+	if got := readEnrichment(t, db, id); !reflect.DeepEqual(got, beforeRow) {
+		t.Fatalf("first merge not kept: %+v", got)
+	}
+	if got := readScan(t, db, scanID); !reflect.DeepEqual(got, beforeScan) {
+		t.Fatalf("history columns changed: %+v", got)
 	}
 }
