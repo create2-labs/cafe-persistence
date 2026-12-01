@@ -506,3 +506,58 @@ func TestEnrichmentCommand_ErrorFieldReachesCommandTrimmed(t *testing.T) {
 		}
 	}
 }
+
+// CA4.2, CA4.3, CA5.6, ET6, design §5.9: a DONE on an existing PENDING row merges the chains, writes the four history
+// columns, and replays as already_applied; a DONE with an unmatched chain is rejected and writes nothing.
+func TestApplyEnrichmentTransition_DoneOnExistingRow(t *testing.T) {
+	db := setupScanAPITestDB(t)
+	ts := startEnrichmentAPI(t, db)
+	defer ts.Close()
+	user := uuid.New()
+	scanID := seedSuccessScan(t, db, user, scan.StateSUCCESS)
+	url := enrichmentURL(ts.URL, scanID.String(), uuid.NewString())
+
+	code, got := postEnrichment(t, url, user, pendingEnrichmentBody("t-pending", user, nil))
+	assertEnrichmentOutcome(t, "create", code, got, "applied", "PENDING")
+
+	unmatched := terminalBody("DONE", user, setResult(map[string]any{
+		"chains": []map[string]any{{"chain_id": 1, "outcome": "observed", "transaction_hash": "0x01"}, {"chain_id": 5, "outcome": "not_observed"}},
+	}))
+	code, got = postEnrichment(t, url, user, unmatched)
+	if got["outcome"] != "rejected" {
+		t.Fatalf("unmatched chain: %#v", got)
+	}
+	if s := readSuccessScan(t, db, scanID); s.PublicKey != "" || s.PublicKeyRecovery != "" {
+		t.Fatalf("rejected DONE wrote history columns: %+v", s)
+	}
+
+	done := terminalBody("DONE", user, setResult(map[string]any{
+		"chains": []map[string]any{{"chain_id": 1, "outcome": "observed", "transaction_hash": "0x01"}},
+	}))
+	code, got = postEnrichment(t, url, user, done)
+	assertEnrichmentOutcome(t, "done", code, got, "applied", "DONE")
+	s := readSuccessScan(t, db, scanID)
+	if s.PublicKey != "04ab" || s.TransactionHash != "0x01" || s.ExposedNetwork != "ethereum" || string(s.PublicKeyRecovery) != "recovered" {
+		t.Fatalf("history columns %+v", s)
+	}
+	rows := enrichmentRows(t, db, scanID)
+	if len(rows) != 1 || rows[0].Status != "DONE" || rows[0].TransitionID != "t-term" || rows[0].Error != "" {
+		t.Fatalf("rows %+v", rows)
+	}
+	chains, err := rows[0].DecodeChains()
+	if err != nil || len(chains) != 2 || chains[0].ChainID != 1 || chains[0].Outcome != "observed" || chains[1].ChainID != 10 {
+		t.Fatalf("chains %+v err %v", chains, err)
+	}
+
+	code, got = postEnrichment(t, url, user, done)
+	assertEnrichmentOutcome(t, "replay", code, got, "already_applied", "DONE")
+}
+
+func readSuccessScan(t *testing.T, db *gorm.DB, id uuid.UUID) domain.ScanResultEntity {
+	t.Helper()
+	var s domain.ScanResultEntity
+	if err := db.Where("id = ?", id).First(&s).Error; err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
