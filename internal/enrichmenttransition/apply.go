@@ -47,7 +47,8 @@ type Result struct {
 	Status  *string
 }
 
-// Apply writes one enrichment transition in one transaction. Until OC-P43 only a missing row is written.
+// Apply writes one enrichment transition in one transaction. Until OC-P43b a missing row is written and an existing row
+// moves from PENDING to RUNNING.
 func Apply(db *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) Result {
 	if db == nil {
 		return Result{Outcome: wallettransition.OutcomeRetryable}
@@ -79,7 +80,7 @@ func applyTx(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Result, 
 		return Result{}, err
 	}
 	if row != nil {
-		return applyExisting(scanID, cmd, row), nil
+		return applyExisting(tx, scanID, cmd, row)
 	}
 	return applyMissing(tx, scanID, enrichmentID, cmd)
 }
@@ -152,25 +153,58 @@ func applyConflict(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Re
 			Msg("enrichment insert conflict without a visible row")
 		return rejected(nil), nil
 	}
-	return applyExisting(scanID, cmd, row), nil
+	return applyExisting(tx, scanID, cmd, row)
 }
 
-// applyExisting applies the existing-row rules of design §5.8. Until OC-P43, every other command is rejected.
-func applyExisting(scanID uuid.UUID, cmd Command, row *domain.ScanEnrichmentEntity) Result {
+// applyExisting applies the existing-row rules of design §5.8 and §5.9. Until OC-P43b, DONE and ERROR are rejected.
+func applyExisting(tx *gorm.DB, scanID uuid.UUID, cmd Command, row *domain.ScanEnrichmentEntity) (Result, error) {
 	status := row.Status
 	if row.ScanID != scanID || row.UserID != cmd.UserID || row.Family != cmd.Family {
-		return rejected(&status)
+		return rejected(&status), nil
 	}
 	if row.TransitionID == cmd.TransitionID {
-		return Result{Outcome: wallettransition.OutcomeAlreadyApplied, Status: &status}
+		return Result{Outcome: wallettransition.OutcomeAlreadyApplied, Status: &status}, nil
 	}
-	if cmd.TargetState != domain.EnrichmentStatusPending {
-		return rejected(&status)
-	}
-	switch status {
+	switch cmd.TargetState {
 	case domain.EnrichmentStatusRunning:
+		return applyRunning(tx, row.EnrichmentID, cmd)
+	case domain.EnrichmentStatusPending:
+		return classify(row, cmd), nil
+	}
+	return rejected(&status), nil
+}
+
+// applyRunning moves a PENDING row to RUNNING (design §5.9, Write). The update is scoped by the source states and writes
+// status, transition_id and updated_at only. When it affects no row, the row is read again and classified.
+func applyRunning(tx *gorm.DB, enrichmentID uuid.UUID, cmd Command) (Result, error) {
+	res := tx.Model(&domain.ScanEnrichmentEntity{}).
+		Where("enrichment_id = ? AND status IN ?", enrichmentID, cmd.SourceStates).
+		Updates(map[string]any{"status": domain.EnrichmentStatusRunning, "transition_id": cmd.TransitionID})
+	if res.Error != nil {
+		return Result{}, fmt.Errorf("update enrichment to running: %w", res.Error)
+	}
+	if res.RowsAffected == 1 {
+		status := domain.EnrichmentStatusRunning
+		return Result{Outcome: wallettransition.OutcomeApplied, Status: &status}, nil
+	}
+	row, err := findEnrichment(tx, enrichmentID)
+	if err != nil {
+		return Result{}, err
+	}
+	if row == nil {
+		return rejected(nil), nil
+	}
+	return classify(row, cmd), nil
+}
+
+// classify maps the stored status of a row that a command did not change (design §5.9, Write).
+func classify(row *domain.ScanEnrichmentEntity, cmd Command) Result {
+	status := row.Status
+	switch {
+	case cmd.TargetState == domain.EnrichmentStatusRunning && status == domain.EnrichmentStatusRunning,
+		cmd.TargetState == domain.EnrichmentStatusPending && status == domain.EnrichmentStatusRunning:
 		return Result{Outcome: wallettransition.OutcomeAlreadyRunning, Status: &status}
-	case domain.EnrichmentStatusDone, domain.EnrichmentStatusError:
+	case status == domain.EnrichmentStatusDone || status == domain.EnrichmentStatusError:
 		return Result{Outcome: wallettransition.OutcomeAlreadyTerminal, Status: &status}
 	}
 	return rejected(&status)
