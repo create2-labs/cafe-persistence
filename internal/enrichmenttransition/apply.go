@@ -49,7 +49,7 @@ type Result struct {
 }
 
 // Apply writes one enrichment transition in one transaction. A missing row is written, and an existing row moves to
-// RUNNING or DONE. ERROR on an existing row is rejected until OC-P43c.
+// RUNNING, DONE, or ERROR.
 func Apply(db *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) Result {
 	if db == nil {
 		return Result{Outcome: wallettransition.OutcomeRetryable}
@@ -157,7 +157,7 @@ func applyConflict(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Re
 	return applyExisting(tx, scanID, cmd, row)
 }
 
-// applyExisting applies the existing-row rules of design §5.8 and §5.9. ERROR on an existing row is rejected until OC-P43c.
+// applyExisting applies the existing-row rules of design §5.8 and §5.9.
 func applyExisting(tx *gorm.DB, scanID uuid.UUID, cmd Command, row *domain.ScanEnrichmentEntity) (Result, error) {
 	status := row.Status
 	if row.ScanID != scanID || row.UserID != cmd.UserID || row.Family != cmd.Family {
@@ -171,6 +171,8 @@ func applyExisting(tx *gorm.DB, scanID uuid.UUID, cmd Command, row *domain.ScanE
 		return applyRunning(tx, row.EnrichmentID, cmd)
 	case domain.EnrichmentStatusDone:
 		return applyDone(tx, scanID, cmd, row)
+	case domain.EnrichmentStatusError:
+		return applyError(tx, cmd, row)
 	case domain.EnrichmentStatusPending:
 		return classify(row, cmd), nil
 	}
@@ -217,30 +219,17 @@ func applyDone(tx *gorm.DB, scanID uuid.UUID, cmd Command, row *domain.ScanEnric
 	if cmd.Result == nil {
 		return rejected(&status), nil
 	}
-	stored, err := row.DecodeChains()
-	if err != nil {
-		log.Error().Err(err).Str("enrichment_id", row.EnrichmentID.String()).Msg("stored enrichment chains are unreadable")
+	stored, ok := decodeStored(row)
+	if !ok {
 		return rejected(&status), nil
 	}
 	merged, ok := mergeChains(stored, cmd.Result.Chains)
 	if !ok || !hasObservation(merged) {
 		return rejected(&status), nil
 	}
-	encoded, err := json.Marshal(merged)
-	if err != nil {
-		return Result{}, fmt.Errorf("encode chains: %w", err)
-	}
-	res := tx.Model(&domain.ScanEnrichmentEntity{}).
-		Where("enrichment_id = ? AND status IN ?", row.EnrichmentID, cmd.SourceStates).
-		Updates(map[string]any{
-			"status": domain.EnrichmentStatusDone, "transition_id": cmd.TransitionID,
-			"chains": string(encoded), "error": cmd.Error,
-		})
-	if res.Error != nil {
-		return Result{}, fmt.Errorf("update enrichment to done: %w", res.Error)
-	}
-	if res.RowsAffected == 0 {
-		return rereadAndClassify(tx, row.EnrichmentID, cmd)
+	res, err := writeTerminal(tx, row.EnrichmentID, cmd, merged)
+	if err != nil || res != nil {
+		return derefResult(res), err
 	}
 	if cmd.Family == domain.EnrichmentFamilyHistory {
 		if err := writeHistoryColumns(tx, scanID, cmd.Result); err != nil {
@@ -251,9 +240,91 @@ func applyDone(tx *gorm.DB, scanID uuid.UUID, cmd Command, row *domain.ScanEnric
 	return Result{Outcome: wallettransition.OutcomeApplied, Status: &done}, nil
 }
 
-// mergeChains replaces, in place, each stored pending chain named by the body. It reports false when a body chain
-// matches no stored pending chain or when a chain is still pending after the merge. The inputs are not modified.
+// applyError fails a PENDING or RUNNING row (design §5.9, Chain merge): the body chains replace the stored pending
+// chains, every chain still pending becomes error, settled chains are kept, and no history column or quota is written.
+// A command without a result has no body chains.
+func applyError(tx *gorm.DB, cmd Command, row *domain.ScanEnrichmentEntity) (Result, error) {
+	status := row.Status
+	if !contains(cmd.SourceStates, status) {
+		return classify(row, cmd), nil
+	}
+	stored, ok := decodeStored(row)
+	if !ok {
+		return rejected(&status), nil
+	}
+	var body []domain.EnrichmentChain
+	if cmd.Result != nil {
+		body = cmd.Result.Chains
+	}
+	merged, ok := replacePending(stored, body)
+	if !ok {
+		return rejected(&status), nil
+	}
+	for i := range merged {
+		if merged[i].Outcome == domain.EnrichmentOutcomePending {
+			merged[i] = domain.EnrichmentChain{ChainID: merged[i].ChainID, Outcome: domain.EnrichmentOutcomeError}
+		}
+	}
+	res, err := writeTerminal(tx, row.EnrichmentID, cmd, merged)
+	if err != nil || res != nil {
+		return derefResult(res), err
+	}
+	failed := domain.EnrichmentStatusError
+	return Result{Outcome: wallettransition.OutcomeApplied, Status: &failed}, nil
+}
+
+// decodeStored decodes the stored chains of a row. It logs and reports false when they are unreadable.
+func decodeStored(row *domain.ScanEnrichmentEntity) ([]domain.EnrichmentChain, bool) {
+	stored, err := row.DecodeChains()
+	if err != nil {
+		log.Error().Err(err).Str("enrichment_id", row.EnrichmentID.String()).Msg("stored enrichment chains are unreadable")
+		return nil, false
+	}
+	return stored, true
+}
+
+// writeTerminal writes the terminal status, transition id, chains and error of the command, scoped by the source
+// states. It returns a non-nil result when the update affected no row and the row was classified again.
+func writeTerminal(tx *gorm.DB, enrichmentID uuid.UUID, cmd Command, chains []domain.EnrichmentChain) (*Result, error) {
+	encoded, err := json.Marshal(chains)
+	if err != nil {
+		return nil, fmt.Errorf("encode chains: %w", err)
+	}
+	res := tx.Model(&domain.ScanEnrichmentEntity{}).
+		Where("enrichment_id = ? AND status IN ?", enrichmentID, cmd.SourceStates).
+		Updates(map[string]any{
+			"status": cmd.TargetState, "transition_id": cmd.TransitionID,
+			"chains": string(encoded), "error": cmd.Error,
+		})
+	if res.Error != nil {
+		return nil, fmt.Errorf("update enrichment to %s: %w", cmd.TargetState, res.Error)
+	}
+	if res.RowsAffected > 0 {
+		return nil, nil
+	}
+	out, err := rereadAndClassify(tx, enrichmentID, cmd)
+	return &out, err
+}
+
+func derefResult(r *Result) Result {
+	if r == nil {
+		return Result{}
+	}
+	return *r
+}
+
+// mergeChains is replacePending, and it also reports false when a chain is still pending after the merge.
 func mergeChains(stored, body []domain.EnrichmentChain) ([]domain.EnrichmentChain, bool) {
+	merged, ok := replacePending(stored, body)
+	if !ok || slices.ContainsFunc(merged, func(c domain.EnrichmentChain) bool { return c.Outcome == domain.EnrichmentOutcomePending }) {
+		return nil, false
+	}
+	return merged, true
+}
+
+// replacePending replaces, in place, each stored pending chain named by the body. It reports false when a body chain
+// matches no stored pending chain. The inputs are not modified.
+func replacePending(stored, body []domain.EnrichmentChain) ([]domain.EnrichmentChain, bool) {
 	merged := append([]domain.EnrichmentChain(nil), stored...)
 	for _, b := range body {
 		i := slices.IndexFunc(merged, func(c domain.EnrichmentChain) bool {
@@ -263,9 +334,6 @@ func mergeChains(stored, body []domain.EnrichmentChain) ([]domain.EnrichmentChai
 			return nil, false
 		}
 		merged[i] = b
-	}
-	if slices.ContainsFunc(merged, func(c domain.EnrichmentChain) bool { return c.Outcome == domain.EnrichmentOutcomePending }) {
-		return nil, false
 	}
 	return merged, true
 }
