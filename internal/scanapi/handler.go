@@ -3,6 +3,7 @@ package scanapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -421,7 +422,41 @@ func (h *Handler) GetWalletScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	row["related_addresses"] = relatedAddressesJSON(related)
+	enrichments, eerr := h.walletScans.ListEnrichments(ent.ID)
+	if eerr != nil {
+		log.Error().Err(eerr).Str("scan_id", ent.ID.String()).Msg("enrichments cannot be read")
+		writeServiceUnavailable(w, r, "wallet scan store is temporarily unavailable")
+		return
+	}
+	items, derr := enrichmentsJSON(enrichments)
+	if derr != nil {
+		log.Error().Err(derr).Str("scan_id", ent.ID.String()).Msg("enrichment chains cannot be decoded")
+		writeServiceUnavailable(w, r, "wallet scan store is temporarily unavailable")
+		return
+	}
+	row["enrichments"] = items
 	writeJSON(w, http.StatusOK, row)
+}
+
+// enrichmentsJSON builds the enrichments array of design 5.10: always an array, each item with
+// enrichment_id, family, status, chains, and error ("" when none). A chains value that does not
+// decode is an error.
+func enrichmentsJSON(rows []domain.ScanEnrichmentEntity) ([]map[string]any, error) {
+	out := make([]map[string]any, 0, len(rows))
+	for _, e := range rows {
+		chains, err := e.DecodeChains()
+		if err != nil {
+			return nil, fmt.Errorf("enrichment %s: %w", e.EnrichmentID, err)
+		}
+		out = append(out, map[string]any{
+			"enrichment_id": e.EnrichmentID.String(),
+			"family":        e.Family,
+			"status":        e.Status,
+			"chains":        chains,
+			"error":         e.Error,
+		})
+	}
+	return out, nil
 }
 
 // relatedAddressesJSON builds the related_addresses array of design 5.4: always an

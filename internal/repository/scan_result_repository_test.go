@@ -266,3 +266,63 @@ func TestListOpenEnrichments_StoreError(t *testing.T) {
 		t.Fatalf("rows %v, err %v, want an error", rows, err)
 	}
 }
+
+func seedScanEnrichmentRow(t *testing.T, db *gorm.DB, scanID, id uuid.UUID, createdAt time.Time) domain.ScanEnrichmentEntity {
+	t.Helper()
+	e := domain.ScanEnrichmentEntity{
+		EnrichmentID: id, ScanID: scanID, Family: "f-" + id.String(), UserID: uuid.New(),
+		Status: "PENDING", Chains: "[]", TransitionID: "t1", CreatedAt: createdAt, UpdatedAt: createdAt,
+	}
+	if err := db.Create(&e).Error; err != nil {
+		t.Fatalf("seed enrichment: %v", err)
+	}
+	return e
+}
+
+// CA4.1: ordered by created_at then enrichment_id; scoped to the scan; soft-deleted rows excluded.
+func TestListEnrichments_OrderScopeAndSoftDelete(t *testing.T) {
+	db, repo := setupScanResultTestDB(t)
+	scanID := uuid.New()
+	base := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	id1 := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+	id2 := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	id3 := uuid.MustParse("00000000-0000-0000-0000-000000000003")
+	seedScanEnrichmentRow(t, db, scanID, id3, base)
+	seedScanEnrichmentRow(t, db, scanID, id1, base)
+	seedScanEnrichmentRow(t, db, scanID, id2, base.Add(-time.Minute))
+	seedScanEnrichmentRow(t, db, uuid.New(), uuid.New(), base)
+	gone := seedScanEnrichmentRow(t, db, scanID, uuid.New(), base.Add(-time.Hour))
+	if err := db.Delete(&gone).Error; err != nil {
+		t.Fatalf("soft delete: %v", err)
+	}
+
+	rows, err := repo.ListEnrichments(scanID)
+	if err != nil {
+		t.Fatalf("ListEnrichments: %v", err)
+	}
+	got := enrichmentIDs(rows)
+	if len(got) != 3 || got[0] != id2 || got[1] != id1 || got[2] != id3 {
+		t.Fatalf("ids = %v, want [%s %s %s]", got, id2, id1, id3)
+	}
+}
+
+// CA4.1: no row gives an empty result and no error.
+func TestListEnrichments_EmptyIsNotAnError(t *testing.T) {
+	_, repo := setupScanResultTestDB(t)
+	rows, err := repo.ListEnrichments(uuid.New())
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("rows %v, err %v, want none and no error", enrichmentIDs(rows), err)
+	}
+}
+
+// CA4.1: a store failure is returned, never an empty result.
+func TestListEnrichments_StoreError(t *testing.T) {
+	db, repo := setupScanResultTestDB(t)
+	if err := db.Migrator().DropTable(&domain.ScanEnrichmentEntity{}); err != nil {
+		t.Fatalf("drop table: %v", err)
+	}
+	rows, err := repo.ListEnrichments(uuid.New())
+	if err == nil || len(rows) != 0 {
+		t.Fatalf("rows %v, err %v, want a store error", enrichmentIDs(rows), err)
+	}
+}
