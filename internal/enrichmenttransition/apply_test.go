@@ -331,18 +331,14 @@ func TestApplyEnrichmentTransition_MissingDoneNeedsObservedOrNotObservedChain(t 
 	}
 }
 
-// Design §5.8, Existing enrichment: until OC-P43c, ERROR is rejected with the stored status (row unchanged); an
-// all-error DONE is rejected on a PENDING row (no observation after the merge) and already_terminal on a terminal row
+// Design §5.8, Existing enrichment: an all-error DONE is rejected on a PENDING row (no observation after the merge) and already_terminal on a terminal row
 // (classification precedes the merge, design §5.12); another id with target PENDING on a terminal row is already_terminal.
-func TestApplyEnrichmentTransition_ExistingRowUntilOCP43c(t *testing.T) {
+func TestApplyEnrichmentTransition_ExistingRowAllErrorDoneAndLatePending(t *testing.T) {
 	db := openDB(t)
 	user := uuid.New()
 	errChain := domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "nonce_unread"}
 	for _, status := range []string{domain.EnrichmentStatusPending, domain.EnrichmentStatusDone, domain.EnrichmentStatusError} {
 		cmds := map[string]Command{"DONE all error": doneCmd(user, "t-new", errChain)}
-		e := doneCmd(user, "t-new", errChain)
-		e.TargetState, e.Error = domain.EnrichmentStatusError, "boom"
-		cmds["ERROR"] = e
 		for name, cmd := range cmds {
 			sid := seedScan(t, db, user, scan.StateSUCCESS)
 			id := seedEnrichment(t, db, sid, user, status)
@@ -746,5 +742,179 @@ func TestApplyEnrichmentTransition_DuplicateDoneIsAlreadyTerminalAndKeepsFirstMe
 	}
 	if got := readScan(t, db, scanID); !reflect.DeepEqual(got, beforeScan) {
 		t.Fatalf("history columns changed: %+v", got)
+	}
+}
+
+func errorCmd(user uuid.UUID, transitionID string, chains ...domain.EnrichmentChain) Command {
+	c := pendingCmd(user, transitionID)
+	c.TargetState, c.Error = domain.EnrichmentStatusError, "boom"
+	c.SourceStates = []string{domain.EnrichmentStatusPending, domain.EnrichmentStatusRunning}
+	c.Result = &EnrichmentTransitionResult{Chains: chains}
+	return c
+}
+
+// CA4.4, CA4.8, design §5.9 (Chain merge): ERROR on PENDING or RUNNING replaces the named pending chains in place,
+// turns the remaining pending chains into error without code, keeps not_observed and error chains with their code, and
+// stores the cause and the transition id.
+func TestApplyEnrichmentTransition_ErrorMergesAndFailsRemainingPending(t *testing.T) {
+	stored := `[{"chain_id":1,"outcome":"pending"},{"chain_id":10,"outcome":"not_observed"},` +
+		`{"chain_id":42,"outcome":"error","code":"nonce_unread"},{"chain_id":137,"outcome":"pending"}]`
+	for _, source := range []string{domain.EnrichmentStatusPending, domain.EnrichmentStatusRunning} {
+		db := openDB(t)
+		user := uuid.New()
+		scanID := seedScan(t, db, user, scan.StateSUCCESS)
+		id := seedChainsEnrichment(t, db, scanID, user, source, stored)
+		before := readScan(t, db, scanID)
+
+		res := Apply(db, scanID, id, errorCmd(user, "t-err", domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"}))
+		if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusError {
+			t.Fatalf("from %s: %+v", source, res)
+		}
+		row := readEnrichment(t, db, id)
+		chains, err := row.DecodeChains()
+		want := []domain.EnrichmentChain{
+			{ChainID: 1, Outcome: domain.EnrichmentOutcomeError},
+			{ChainID: 10, Outcome: domain.EnrichmentOutcomeNotObserved},
+			{ChainID: 42, Outcome: domain.EnrichmentOutcomeError, Code: "nonce_unread"},
+			{ChainID: 137, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"},
+		}
+		if err != nil || !reflect.DeepEqual(chains, want) {
+			t.Fatalf("from %s: chains %+v err %v, want %+v", source, chains, err, want)
+		}
+		if row.Status != domain.EnrichmentStatusError || row.Error != "boom" || row.TransitionID != "t-err" {
+			t.Fatalf("from %s: row %+v", source, row)
+		}
+		// CA4.5: the history columns are not written on ERROR.
+		if got := readScan(t, db, scanID); !reflect.DeepEqual(got, before) {
+			t.Fatalf("from %s: scan row changed: %+v", source, got)
+		}
+	}
+}
+
+// CA4.4, design §5.9: a body chain that matches no stored pending chain is rejected with the stored status; the row and
+// the scan are unchanged. An ERROR with an all-error body is valid.
+func TestApplyEnrichmentTransition_ErrorRejectsUnmatchedBodyChainAndAcceptsAllError(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID := seedScan(t, db, user, scan.StateSUCCESS)
+	id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusRunning, openChains)
+	beforeRow := readEnrichment(t, db, id)
+	for name, c := range map[string]domain.EnrichmentChain{
+		"not stored":       {ChainID: 5, Outcome: domain.EnrichmentOutcomeError},
+		"not pending":      {ChainID: 10, Outcome: domain.EnrichmentOutcomeError},
+		"already replaced": {ChainID: 1, Outcome: domain.EnrichmentOutcomeError},
+	} {
+		chains := []domain.EnrichmentChain{c}
+		if name == "already replaced" {
+			chains = []domain.EnrichmentChain{c, c}
+		}
+		res := Apply(db, scanID, id, errorCmd(user, "t-bad", chains...))
+		if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != domain.EnrichmentStatusRunning {
+			t.Fatalf("%s: %+v", name, res)
+		}
+		if got := readEnrichment(t, db, id); !reflect.DeepEqual(got, beforeRow) {
+			t.Fatalf("%s: row changed: %+v", name, got)
+		}
+	}
+	res := Apply(db, scanID, id, errorCmd(user, "t-ok",
+		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"},
+		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"}))
+	if res.Outcome != wallettransition.OutcomeApplied {
+		t.Fatalf("all-error ERROR: %+v", res)
+	}
+}
+
+// CA4.4, design §5.9 and §5.12: a later command on an ERROR row is already_terminal, the same id is already_applied, and a
+// soft-deleted row is rejected; nothing changes.
+func TestApplyEnrichmentTransition_ErrorThenLaterCommands(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID := seedScan(t, db, user, scan.StateSUCCESS)
+	id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusPending, openChains)
+	if res := Apply(db, scanID, id, errorCmd(user, "t-err")); res.Outcome != wallettransition.OutcomeApplied {
+		t.Fatalf("first: %+v", res)
+	}
+	beforeRow, beforeScan := readEnrichment(t, db, id), readScan(t, db, scanID)
+	done := doneCmd(user, "t-other", domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeObserved})
+	cmds := map[string]Command{"ERROR": errorCmd(user, "t-other"), "DONE": done, "RUNNING": runningCmd(user, "t-other")}
+	for name, cmd := range cmds {
+		res := Apply(db, scanID, id, cmd)
+		if res.Outcome != wallettransition.OutcomeAlreadyTerminal || res.Status == nil || *res.Status != domain.EnrichmentStatusError {
+			t.Fatalf("%s: %+v", name, res)
+		}
+	}
+	if res := Apply(db, scanID, id, errorCmd(user, "t-err")); res.Outcome != wallettransition.OutcomeAlreadyApplied {
+		t.Fatalf("replay: %+v", res)
+	}
+	if !reflect.DeepEqual(readEnrichment(t, db, id), beforeRow) || !reflect.DeepEqual(readScan(t, db, scanID), beforeScan) {
+		t.Fatal("rows changed")
+	}
+	goneScan := seedScan(t, db, user, scan.StateSUCCESS)
+	gone := seedChainsEnrichment(t, db, goneScan, user, domain.EnrichmentStatusPending, openChains)
+	if err := db.Delete(&domain.ScanEnrichmentEntity{}, "enrichment_id = ?", gone).Error; err != nil {
+		t.Fatal(err)
+	}
+	if res := Apply(db, goneScan, gone, errorCmd(user, "t-gone")); res.Outcome != wallettransition.OutcomeRejected {
+		t.Fatalf("soft-deleted: %+v", res)
+	}
+}
+
+// Design §5.9 (Unreadable stored chains), OC-P43c: ERROR on a row whose chains cannot be decoded is rejected with the
+// stored status, logs at Error, and leaves the scan_enrichments row unchanged.
+func TestApplyEnrichmentTransition_ErrorWithUnreadableStoredChainsIsRejected(t *testing.T) {
+	for _, stored := range []string{"not json", "", "null"} {
+		db := openDB(t)
+		user := uuid.New()
+		scanID := seedScan(t, db, user, scan.StateSUCCESS)
+		id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusRunning, stored)
+		beforeRow, beforeScan := readEnrichment(t, db, id), readScan(t, db, scanID)
+
+		var buf bytes.Buffer
+		prev := log.Logger
+		log.Logger = zerolog.New(&buf)
+		res := Apply(db, scanID, id, errorCmd(user, "t-new"))
+		log.Logger = prev
+
+		if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != domain.EnrichmentStatusRunning {
+			t.Fatalf("stored %q: %+v", stored, res)
+		}
+		if !reflect.DeepEqual(readEnrichment(t, db, id), beforeRow) || !reflect.DeepEqual(readScan(t, db, scanID), beforeScan) {
+			t.Fatalf("stored %q: rows changed", stored)
+		}
+		for _, want := range []string{`"level":"error"`, id.String(), "decode scan_enrichments.chains: invalid JSON array"} {
+			if !strings.Contains(buf.String(), want) {
+				t.Fatalf("stored %q: log %q lacks %q", stored, buf.String(), want)
+			}
+		}
+	}
+}
+
+// CA4.4, CA4.8, design §5.8 (body table): ERROR without result on an existing row (the Discovery abandon) applies; every
+// pending chain becomes error without code and settled chains are kept.
+func TestApplyEnrichmentTransition_ErrorWithoutResultFailsPendingChains(t *testing.T) {
+	stored := `[{"chain_id":1,"outcome":"pending"},{"chain_id":10,"outcome":"not_observed"},` +
+		`{"chain_id":42,"outcome":"error","code":"nonce_unread"}]`
+	for _, source := range []string{domain.EnrichmentStatusPending, domain.EnrichmentStatusRunning} {
+		db := openDB(t)
+		user := uuid.New()
+		scanID := seedScan(t, db, user, scan.StateSUCCESS)
+		id := seedChainsEnrichment(t, db, scanID, user, source, stored)
+		cmd := errorCmd(user, "t-abandon")
+		cmd.Result = nil
+
+		res := Apply(db, scanID, id, cmd)
+		if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusError {
+			t.Fatalf("from %s: %+v", source, res)
+		}
+		row := readEnrichment(t, db, id)
+		chains, err := row.DecodeChains()
+		want := []domain.EnrichmentChain{
+			{ChainID: 1, Outcome: domain.EnrichmentOutcomeError},
+			{ChainID: 10, Outcome: domain.EnrichmentOutcomeNotObserved},
+			{ChainID: 42, Outcome: domain.EnrichmentOutcomeError, Code: "nonce_unread"},
+		}
+		if err != nil || !reflect.DeepEqual(chains, want) || row.Error != "boom" || row.TransitionID != "t-abandon" {
+			t.Fatalf("from %s: row %+v chains %+v err %v", source, row, chains, err)
+		}
 	}
 }
