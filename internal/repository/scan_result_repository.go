@@ -20,6 +20,9 @@ type ScanResultRepository interface {
 	ListOwnerWalletScansDiscoveryV1(userID uuid.UUID, address string, limit, offset int) ([]*domain.ScanResultEntity, int64, error)
 	ListOwnerWalletScansByAddress(userID uuid.UUID, address string) ([]*domain.ScanResultEntity, error)
 	ListRelatedAddresses(scanID uuid.UUID) ([]domain.ScanRelatedAddressEntity, error)
+	// ListEnrichments returns the live enrichments of a wallet scan, ordered by created_at then enrichment_id
+	// (design §5.10). It is scoped by the scan, not by the user: the caller has already checked ownership.
+	ListEnrichments(scanID uuid.UUID) ([]domain.ScanEnrichmentEntity, error)
 	// ListOpenEnrichments is cross-user: it has no user filter and returns the user_id of every row. It is
 	// only for the internal open-enrichment route. It returns the live enrichments whose status is in statuses
 	// and whose created_at is before the bound, ordered by created_at then enrichment_id, at most limit rows (design §5.11).
@@ -112,6 +115,17 @@ func (r *scanResultRepository) ListRelatedAddresses(scanID uuid.UUID) ([]domain.
 	err := r.db.Where("scan_id = ?", scanID).Order("chain_id ASC, role ASC, address ASC").Find(&out).Error
 	if err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+// ListEnrichments returns the live enrichments of a wallet scan, ordered by created_at then enrichment_id.
+// GORM's default scope excludes soft-deleted rows (design §5.10).
+func (r *scanResultRepository) ListEnrichments(scanID uuid.UUID) ([]domain.ScanEnrichmentEntity, error) {
+	var out []domain.ScanEnrichmentEntity
+	err := r.db.Where("scan_id = ?", scanID).Order("created_at ASC, enrichment_id ASC").Find(&out).Error
+	if err != nil {
+		return nil, fmt.Errorf("list enrichments: %w", err)
 	}
 	return out, nil
 }

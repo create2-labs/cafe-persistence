@@ -1052,6 +1052,32 @@ components:
           description: |
             Related addresses of the scan, ordered by chain_id, role, then address; empty when
             there is none. Present on the by-id route only; the list route omits it.
+        enrichments:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScanEnrichment"
+          description: |
+            Live enrichments of the scan, ordered by created_at, then enrichment_id; empty when there
+            is none. Present on the by-id route only; the list route omits it.
+
+    ScanEnrichment:
+      type: object
+      required: [enrichment_id, family, status, chains, error]
+      properties:
+        enrichment_id:
+          type: string
+          format: uuid
+        family:
+          type: string
+        status:
+          $ref: "#/components/schemas/EnrichmentStatus"
+        chains:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnrichmentChain"
+        error:
+          type: string
+          description: Empty when there is none.
 
     RelatedAddress:
       type: object

@@ -695,3 +695,113 @@ func TestScanAPI_GetWalletScan_RelatedAddresses_ContractDesignator(t *testing.T)
 		t.Errorf("row = %#v", m)
 	}
 }
+
+func seedScanEnrichment(t *testing.T, db *gorm.DB, scanID uuid.UUID, id uuid.UUID, family, status, chains, errCode string, created time.Time) {
+	t.Helper()
+	e := domain.ScanEnrichmentEntity{
+		EnrichmentID: id, ScanID: scanID, UserID: uuid.New(), Family: family, Status: status,
+		Chains: chains, Error: errCode, TransitionID: "t-" + id.String(), CreatedAt: created, UpdatedAt: created,
+	}
+	if err := db.Create(&e).Error; err != nil {
+		t.Fatalf("seed enrichment: %v", err)
+	}
+}
+
+// CA4.1: the by-id route returns enrichments[] with the five fields, ordered by created_at then
+// enrichment_id; a soft-deleted row and another scan's row are excluded; no row gives [].
+func TestScanAPI_GetWalletScan_Enrichments(t *testing.T) {
+	db := setupScanAPITestDB(t)
+	userID, scanID, emptyID, otherScan := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	seedWalletRow(t, db, domain.ScanResultEntity{ID: scanID, UserID: userID, Address: "0xabc", Status: scan.StateSUCCESS, AccountType: "eoa"})
+	seedWalletRow(t, db, domain.ScanResultEntity{ID: emptyID, UserID: userID, Address: "0xdef", Status: scan.StateSUCCESS, AccountType: "eoa"})
+	base := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	id1 := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+	id2 := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	id3 := uuid.MustParse("00000000-0000-0000-0000-000000000003")
+	idGone := uuid.MustParse("00000000-0000-0000-0000-000000000004")
+	pendingChains := `[{"chain_id":1,"outcome":"pending"},{"chain_id":10,"outcome":"not_observed"},{"chain_id":8453,"outcome":"error","code":"nonce_unread"}]`
+	seedScanEnrichment(t, db, scanID, id2, "history", "PENDING", pendingChains, "", base)
+	seedScanEnrichment(t, db, scanID, id1, "deployer", "ERROR", `[{"chain_id":1,"outcome":"error","code":"nonce_unread"}]`, "nonce_unread", base)
+	seedScanEnrichment(t, db, scanID, id3, "other", "DONE", "[]", "", base.Add(-time.Hour))
+	seedScanEnrichment(t, db, scanID, idGone, "gone", "PENDING", "[]", "", base.Add(time.Hour))
+	seedScanEnrichment(t, db, otherScan, uuid.New(), "history", "PENDING", "[]", "", base)
+	if err := db.Where("enrichment_id = ?", idGone).Delete(&domain.ScanEnrichmentEntity{}).Error; err != nil {
+		t.Fatalf("soft delete: %v", err)
+	}
+	ts := newTestScanAPIServer(t, newMemoryPendingRepo(), db)
+	defer ts.Close()
+
+	code, body := getWalletScanRow(t, ts, userID, scanID)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	list, ok := body["enrichments"].([]any)
+	if !ok || len(list) != 3 {
+		t.Fatalf("enrichments = %#v, want 3 items", body["enrichments"])
+	}
+	var got []string
+	for _, it := range list {
+		got = append(got, it.(map[string]any)["enrichment_id"].(string))
+	}
+	want := []string{id3.String(), id1.String(), id2.String()}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("order = %v, want %v", got, want)
+	}
+	// id1 (ERROR, error code) and id2 (PENDING, three chain outcomes) carry exactly the five fields.
+	errItem, pendItem := list[1].(map[string]any), list[2].(map[string]any)
+	if len(errItem) != 5 || len(pendItem) != 5 {
+		t.Fatalf("items have %d and %d keys, want 5: %#v %#v", len(errItem), len(pendItem), errItem, pendItem)
+	}
+	if errItem["family"] != "deployer" || errItem["status"] != "ERROR" || errItem["error"] != "nonce_unread" {
+		t.Errorf("error item = %#v", errItem)
+	}
+	if pendItem["family"] != "history" || pendItem["status"] != "PENDING" || pendItem["error"] != "" {
+		t.Errorf("pending item = %#v", pendItem)
+	}
+	chains, ok := pendItem["chains"].([]any)
+	if !ok || len(chains) != 3 {
+		t.Fatalf("chains = %#v, want 3 entries", pendItem["chains"])
+	}
+	if c := chains[0].(map[string]any); c["chain_id"] != float64(1) || c["outcome"] != "pending" {
+		t.Errorf("chains[0] = %#v", c)
+	}
+	if c := chains[2].(map[string]any); c["outcome"] != "error" || c["code"] != "nonce_unread" {
+		t.Errorf("chains[2] = %#v", c)
+	}
+
+	// No row: [].
+	_, empty := getWalletScanRow(t, ts, userID, emptyID)
+	if l, ok := empty["enrichments"].([]any); !ok || len(l) != 0 {
+		t.Errorf("enrichments = %#v, want []", empty["enrichments"])
+	}
+
+	// The list route is unchanged: no enrichments key.
+	resp := doAuthRequest(t, http.MethodGet, ts.URL+scanroutes.V1Base+scanroutes.WalletScans, userID, nil)
+	defer func() { _ = resp.Body.Close() }()
+	var page struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	for _, it := range page.Items {
+		if _, ok := it["enrichments"]; ok {
+			t.Errorf("list item has enrichments")
+		}
+	}
+}
+
+// CA4.1, design 5.10: a stored chains value that does not decode gives 503 service_unavailable.
+func TestScanAPI_GetWalletScan_EnrichmentsDecodeErrorIs503(t *testing.T) {
+	db := setupScanAPITestDB(t)
+	userID, scanID := uuid.New(), uuid.New()
+	seedWalletRow(t, db, domain.ScanResultEntity{ID: scanID, UserID: userID, Address: "0xabc", Status: scan.StateSUCCESS, AccountType: "eoa"})
+	seedScanEnrichment(t, db, scanID, uuid.New(), "history", "PENDING", "not json", "", time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC))
+	ts := newTestScanAPIServer(t, newMemoryPendingRepo(), db)
+	defer ts.Close()
+
+	code, body := getWalletScanRow(t, ts, userID, scanID)
+	if code != http.StatusServiceUnavailable || body["error"] != "service_unavailable" {
+		t.Fatalf("got %d %#v, want 503 service_unavailable", code, body)
+	}
+}

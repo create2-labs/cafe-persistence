@@ -569,3 +569,23 @@ func TestScanV1OpenAPI_OpenEnrichmentsRoute(t *testing.T) {
 		t.Errorf("OpenEnrichment.required = %v, want %v", got, want)
 	}
 }
+
+// CA4.1: ScanEnrichment is a schema with the five fields of design 5.10, and WalletScanRow documents enrichments.
+func TestScanV1OpenAPI_ScanEnrichment(t *testing.T) {
+	spec := loadScanV1OpenAPISpec(t)
+	schemas := spec["components"].(map[string]any)["schemas"].(map[string]any)
+	props, _ := schemaProps(t, schemas, "ScanEnrichment")
+	want := []string{"enrichment_id", "family", "status", "chains", "error"}
+	if len(props) != len(want) {
+		t.Errorf("ScanEnrichment properties = %v, want exactly %v", props, want)
+	}
+	for _, k := range want {
+		if _, ok := props[k]; !ok {
+			t.Errorf("ScanEnrichment.%s missing", k)
+		}
+	}
+	rowProps, _ := schemaProps(t, schemas, "WalletScanRow")
+	if _, ok := rowProps["enrichments"]; !ok {
+		t.Error("WalletScanRow.enrichments missing")
+	}
+}
