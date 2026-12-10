@@ -1,5 +1,33 @@
 # Changelog
 
+## [3.2.0](https://github.com/create2-labs/cafe-persistence/compare/v3.1.0...v3.2.0) (2026-12-02)
+
+
+### Features
+
+* **scan:** accept done and error bodies for a missing enrichment ([27ba35d](https://github.com/create2-labs/cafe-persistence/commit/27ba35d556fa8a595defeb7e75605eafddcdacbc))
+* **scan:** accept done and error bodies for a missing enrichment ([4fccecc](https://github.com/create2-labs/cafe-persistence/commit/4fccecce53ee9fde624f9dbd10b5e543cef9f768))
+* **scan:** complete an enrichment and store its history ([a5d1d6d](https://github.com/create2-labs/cafe-persistence/commit/a5d1d6d82f76343c0331093a406a74199da822b6))
+* **scan:** complete an enrichment and store its history ([f03a370](https://github.com/create2-labs/cafe-persistence/commit/f03a37005cb3c6b0968745b54e21609c69f15ed8))
+* **scan:** create a missing enrichment in one transaction ([5eae9ab](https://github.com/create2-labs/cafe-persistence/commit/5eae9ab452053089e10d1f959803ccfe8fd32fd7))
+* **scan:** create a missing enrichment in one transaction ([173f15f](https://github.com/create2-labs/cafe-persistence/commit/173f15f312deeae16a0bebf4e2d5e0dbb84b96fa))
+* **scan:** fail an enrichment and keep its settled chains ([26e9e6d](https://github.com/create2-labs/cafe-persistence/commit/26e9e6d869e91b5a295904f53c84ff43ccb0be72))
+* **scan:** fail an enrichment and keep its settled chains ([dee5c3b](https://github.com/create2-labs/cafe-persistence/commit/dee5c3ba9b95dbc888d188e6400c8068877b8f56))
+* **scan:** list open enrichments for the abandon ([da1c049](https://github.com/create2-labs/cafe-persistence/commit/da1c049a44b6729087ae757dc483a56c010871ac))
+* **scan:** list open enrichments for the abandon ([1cefdf3](https://github.com/create2-labs/cafe-persistence/commit/1cefdf36e5d2e81842781f8158515e77a3705812))
+* **scan:** move an enrichment from pending to running ([c53fda3](https://github.com/create2-labs/cafe-persistence/commit/c53fda31b349b4e0f8a37079d65a54f5404e5626))
+* **scan:** move an enrichment from pending to running ([bc85b36](https://github.com/create2-labs/cafe-persistence/commit/bc85b366ccecf8a18832dfeab3df2f07b60ebdb6))
+* **scan:** return enrichments in the wallet scan row ([c1b4dc6](https://github.com/create2-labs/cafe-persistence/commit/c1b4dc6e16155334da84c275035fb95f275e45b5))
+* **scan:** return enrichments in the wallet scan row ([934e55a](https://github.com/create2-labs/cafe-persistence/commit/934e55aad40b1df14b8a5f17ffe3419ff1384c86))
+* **scan:** serve the enrichment transition route for pending enrichments ([6a33c1a](https://github.com/create2-labs/cafe-persistence/commit/6a33c1a190a790f680a94bd89c12b02d09916b74))
+* **scan:** serve the enrichment transition route for pending enrichments ([aa3beaf](https://github.com/create2-labs/cafe-persistence/commit/aa3beaf19bba747b4a84f23d610d62d9593153e4))
+
+
+### Bug Fixes
+
+* **scan:** drop chains from the open-enrichment contract ([4964f6a](https://github.com/create2-labs/cafe-persistence/commit/4964f6a722079a4a825d6fa0e81fc2f17290acd6))
+* **scan:** drop chains from the open-enrichment contract ([5d480fa](https://github.com/create2-labs/cafe-persistence/commit/5d480fa16aa6dd257c36d2b635dd6bb2d879396b))
+
 ## [3.1.0](https://github.com/create2-labs/cafe-persistence/compare/v3.0.0...v3.1.0) (2026-11-25)
 
 
