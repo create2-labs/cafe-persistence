@@ -200,6 +200,7 @@ func TestApplyEnrichmentTransition_ProtocolAndRejections(t *testing.T) {
 		"two sources for PENDING":     func(b map[string]any) { b["source_states"] = []string{"PENDING", "RUNNING"} },
 		"empty sources":               func(b map[string]any) { b["source_states"] = []string{} },
 		"quota keep":                  func(b map[string]any) { b["quota_action"] = "keep" },
+		"quota release":               func(b map[string]any) { b["quota_action"] = "release" },
 		"error text on PENDING":       func(b map[string]any) { b["error"] = "boom" },
 		"result absent":               func(b map[string]any) { delete(b, "result") },
 		"result without chains":       func(b map[string]any) { b["result"] = map[string]any{} },

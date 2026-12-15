@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"cafe-persistence/internal/domain"
+	"cafe-persistence/internal/repository"
 	"cafe-persistence/internal/wallettransition"
 	"cafe-persistence/pkg/scan"
 
@@ -17,6 +18,8 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+var errKeepMissing = errors.New("enrichmenttransition: keep without ledger reservation")
 
 var errNoHistoryRow = errors.New("enrichmenttransition: history columns update affected no scan row")
 
@@ -49,15 +52,15 @@ type Result struct {
 }
 
 // Apply writes one enrichment transition in one transaction. A missing row is written, and an existing row moves to
-// RUNNING, DONE, or ERROR.
-func Apply(db *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) Result {
+// RUNNING, DONE, or ERROR. The ledger keeps or releases the credit of an ordered enrichment (design §5.21).
+func Apply(db *gorm.DB, ledger repository.ScanUsageLedgerRepository, scanID, enrichmentID uuid.UUID, cmd Command) Result {
 	if db == nil {
 		return Result{Outcome: wallettransition.OutcomeRetryable}
 	}
 	var out Result
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var err error
-		out, err = applyTx(tx, scanID, enrichmentID, cmd)
+		out, err = applyTx(tx, ledger, scanID, enrichmentID, cmd)
 		return err
 	})
 	if err != nil {
@@ -68,7 +71,7 @@ func Apply(db *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) Result {
 	return out
 }
 
-func applyTx(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Result, error) {
+func applyTx(tx *gorm.DB, ledger repository.ScanUsageLedgerRepository, scanID, enrichmentID uuid.UUID, cmd Command) (Result, error) {
 	ok, err := scanAllows(tx, scanID, cmd.UserID)
 	if err != nil {
 		return Result{}, err
@@ -81,9 +84,9 @@ func applyTx(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Result, 
 		return Result{}, err
 	}
 	if row != nil {
-		return applyExisting(tx, scanID, cmd, row)
+		return applyExisting(tx, ledger, scanID, cmd, row)
 	}
-	return applyMissing(tx, scanID, enrichmentID, cmd)
+	return applyMissing(tx, ledger, scanID, enrichmentID, cmd)
 }
 
 // scanAllows locks the scan row and reports whether it is live, owned by the user, and SUCCESS (design §5.8, The scan check).
@@ -113,7 +116,7 @@ func findEnrichment(tx *gorm.DB, enrichmentID uuid.UUID) (*domain.ScanEnrichment
 	return &row, nil
 }
 
-func applyMissing(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Result, error) {
+func applyMissing(tx *gorm.DB, ledger repository.ScanUsageLedgerRepository, scanID, enrichmentID uuid.UUID, cmd Command) (Result, error) {
 	if cmd.TargetState == domain.EnrichmentStatusRunning || !contains(cmd.SourceStates, domain.EnrichmentStatusPending) || cmd.Result == nil {
 		return rejected(nil), nil
 	}
@@ -133,7 +136,7 @@ func applyMissing(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Res
 		return Result{}, fmt.Errorf("insert enrichment: %w", res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return applyConflict(tx, scanID, enrichmentID, cmd)
+		return applyConflict(tx, ledger, scanID, enrichmentID, cmd)
 	}
 	if cmd.TargetState == domain.EnrichmentStatusDone && cmd.Family == domain.EnrichmentFamilyHistory {
 		if err := writeHistoryColumns(tx, scanID, cmd.Result); err != nil {
@@ -144,7 +147,7 @@ func applyMissing(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Res
 }
 
 // applyConflict handles an insert that affected no row: a concurrent winner is an existing row, anything else is rejected.
-func applyConflict(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Result, error) {
+func applyConflict(tx *gorm.DB, ledger repository.ScanUsageLedgerRepository, scanID, enrichmentID uuid.UUID, cmd Command) (Result, error) {
 	row, err := findEnrichment(tx, enrichmentID)
 	if err != nil {
 		return Result{}, err
@@ -154,11 +157,11 @@ func applyConflict(tx *gorm.DB, scanID, enrichmentID uuid.UUID, cmd Command) (Re
 			Msg("enrichment insert conflict without a visible row")
 		return rejected(nil), nil
 	}
-	return applyExisting(tx, scanID, cmd, row)
+	return applyExisting(tx, ledger, scanID, cmd, row)
 }
 
 // applyExisting applies the existing-row rules of design §5.8 and §5.9.
-func applyExisting(tx *gorm.DB, scanID uuid.UUID, cmd Command, row *domain.ScanEnrichmentEntity) (Result, error) {
+func applyExisting(tx *gorm.DB, ledger repository.ScanUsageLedgerRepository, scanID uuid.UUID, cmd Command, row *domain.ScanEnrichmentEntity) (Result, error) {
 	status := row.Status
 	if row.ScanID != scanID || row.UserID != cmd.UserID || row.Family != cmd.Family {
 		return rejected(&status), nil
@@ -170,9 +173,9 @@ func applyExisting(tx *gorm.DB, scanID uuid.UUID, cmd Command, row *domain.ScanE
 	case domain.EnrichmentStatusRunning:
 		return applyRunning(tx, row.EnrichmentID, cmd)
 	case domain.EnrichmentStatusDone:
-		return applyDone(tx, scanID, cmd, row)
+		return applyDone(tx, ledger, scanID, cmd, row)
 	case domain.EnrichmentStatusError:
-		return applyError(tx, cmd, row)
+		return applyError(tx, ledger, cmd, row)
 	case domain.EnrichmentStatusPending:
 		return classify(row, cmd), nil
 	}
@@ -211,7 +214,7 @@ func rereadAndClassify(tx *gorm.DB, enrichmentID uuid.UUID, cmd Command) (Result
 // applyDone merges a DONE result into the stored chains (design §5.9, Chain merge) and writes the row and, for the
 // history family, the history columns. A row whose status is not a source state is classified before any merge, so a
 // duplicate DONE is already_terminal whatever its chains. Unreadable stored chains are rejected without any write.
-func applyDone(tx *gorm.DB, scanID uuid.UUID, cmd Command, row *domain.ScanEnrichmentEntity) (Result, error) {
+func applyDone(tx *gorm.DB, ledger repository.ScanUsageLedgerRepository, scanID uuid.UUID, cmd Command, row *domain.ScanEnrichmentEntity) (Result, error) {
 	status := row.Status
 	if !contains(cmd.SourceStates, status) {
 		return classify(row, cmd), nil
@@ -227,9 +230,15 @@ func applyDone(tx *gorm.DB, scanID uuid.UUID, cmd Command, row *domain.ScanEnric
 	if !ok || !hasObservation(merged) {
 		return rejected(&status), nil
 	}
+	if stop, err := prepareQuota(tx, ledger, row, cmd); err != nil || stop != nil {
+		return derefResult(stop), err
+	}
 	res, err := writeTerminal(tx, row.EnrichmentID, cmd, merged)
 	if err != nil || res != nil {
 		return derefResult(res), err
+	}
+	if err := finishQuota(tx, ledger, row.EnrichmentID, cmd); err != nil {
+		return Result{}, err
 	}
 	if cmd.Family == domain.EnrichmentFamilyHistory {
 		if err := writeHistoryColumns(tx, scanID, cmd.Result); err != nil {
@@ -241,9 +250,10 @@ func applyDone(tx *gorm.DB, scanID uuid.UUID, cmd Command, row *domain.ScanEnric
 }
 
 // applyError fails a PENDING or RUNNING row (design §5.9, Chain merge): the body chains replace the stored pending
-// chains, every chain still pending becomes error, settled chains are kept, and no history column or quota is written.
+// chains, every chain still pending becomes error, settled chains are kept, and no history column is written. The credit
+// of the enrichment is released with the write when the command asks for it.
 // A command without a result has no body chains.
-func applyError(tx *gorm.DB, cmd Command, row *domain.ScanEnrichmentEntity) (Result, error) {
+func applyError(tx *gorm.DB, ledger repository.ScanUsageLedgerRepository, cmd Command, row *domain.ScanEnrichmentEntity) (Result, error) {
 	status := row.Status
 	if !contains(cmd.SourceStates, status) {
 		return classify(row, cmd), nil
@@ -265,12 +275,68 @@ func applyError(tx *gorm.DB, cmd Command, row *domain.ScanEnrichmentEntity) (Res
 			merged[i] = domain.EnrichmentChain{ChainID: merged[i].ChainID, Outcome: domain.EnrichmentOutcomeError}
 		}
 	}
+	if stop, err := prepareQuota(tx, ledger, row, cmd); err != nil || stop != nil {
+		return derefResult(stop), err
+	}
 	res, err := writeTerminal(tx, row.EnrichmentID, cmd, merged)
 	if err != nil || res != nil {
 		return derefResult(res), err
 	}
+	if err := finishQuota(tx, ledger, row.EnrichmentID, cmd); err != nil {
+		return Result{}, err
+	}
 	failed := domain.EnrichmentStatusError
 	return Result{Outcome: wallettransition.OutcomeApplied, Status: &failed}, nil
+}
+
+// prepareQuota applies design §5.21 rule 4 before the write. It returns a result when the command must stop: a keep or
+// release without a ledger is retryable, and so is a keep whose ledger row of the enrichment is missing.
+func prepareQuota(tx *gorm.DB, ledger repository.ScanUsageLedgerRepository, row *domain.ScanEnrichmentEntity, cmd Command) (*Result, error) {
+	if cmd.QuotaAction == wallettransition.QuotaNone {
+		return nil, nil
+	}
+	status := row.Status
+	stop := &Result{Outcome: wallettransition.OutcomeRetryable, Status: &status}
+	if ledger == nil {
+		return stop, nil
+	}
+	if cmd.QuotaAction != wallettransition.QuotaKeep {
+		return nil, nil
+	}
+	has, err := ledger.HasSuccessUsageForScanInTx(tx, row.EnrichmentID)
+	if err != nil {
+		return nil, fmt.Errorf("read enrichment ledger row: %w", err)
+	}
+	if !has {
+		noteKeepMissing(row.ScanID, row.EnrichmentID)
+		return stop, nil
+	}
+	return nil, nil
+}
+
+// finishQuota applies design §5.21 rule 5 once the write took effect, in the same transaction: release deletes the
+// ledger row of the enrichment, and keep checks that it is still there. The ledger row of the scan is never touched.
+func finishQuota(tx *gorm.DB, ledger repository.ScanUsageLedgerRepository, enrichmentID uuid.UUID, cmd Command) error {
+	switch cmd.QuotaAction {
+	case wallettransition.QuotaRelease:
+		if err := ledger.ReleaseSuccessUsageByScanIDInTx(tx, enrichmentID); err != nil {
+			return fmt.Errorf("release enrichment credit: %w", err)
+		}
+	case wallettransition.QuotaKeep:
+		has, err := ledger.HasSuccessUsageForScanInTx(tx, enrichmentID)
+		if err != nil {
+			return fmt.Errorf("read enrichment ledger row: %w", err)
+		}
+		if !has {
+			return errKeepMissing
+		}
+	}
+	return nil
+}
+
+func noteKeepMissing(scanID, enrichmentID uuid.UUID) {
+	log.Warn().Str("scan_id", scanID.String()).Str("enrichment_id", enrichmentID.String()).
+		Msg("enrichment transition keep without ledger reservation")
 }
 
 // decodeStored decodes the stored chains of a row. It logs and reports false when they are unreadable.
