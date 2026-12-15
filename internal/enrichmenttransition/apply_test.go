@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"cafe-persistence/internal/domain"
+	"cafe-persistence/internal/repository"
 	"cafe-persistence/internal/wallettransition"
 	"cafe-persistence/pkg/scan"
 
@@ -24,7 +25,7 @@ func openDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&domain.ScanResultEntity{}, &domain.ScanEnrichmentEntity{}); err != nil {
+	if err := db.AutoMigrate(&domain.ScanResultEntity{}, &domain.ScanEnrichmentEntity{}, &domain.ScanUsageEventEntity{}); err != nil {
 		t.Fatal(err)
 	}
 	sqlDB, err := db.DB()
@@ -70,7 +71,7 @@ func TestApplyEnrichmentTransition_CreatesMissingPending(t *testing.T) {
 	user := uuid.New()
 	scanID, enrichmentID := seedScan(t, db, user, scan.StateSUCCESS), uuid.New()
 
-	res := Apply(db, scanID, enrichmentID, pendingCmd(user, "t-1"))
+	res := Apply(db, nil, scanID, enrichmentID, pendingCmd(user, "t-1"))
 	if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusPending {
 		t.Fatalf("result %+v", res)
 	}
@@ -103,7 +104,7 @@ func TestApplyEnrichmentTransition_CreatesMissingDoneWritesHistoryColumns(t *tes
 		PublicKeyRecovery: "recovered",
 	}
 
-	res := Apply(db, scanID, uuid.New(), cmd)
+	res := Apply(db, nil, scanID, uuid.New(), cmd)
 	if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
 		t.Fatalf("result %+v", res)
 	}
@@ -129,7 +130,7 @@ func TestApplyEnrichmentTransition_CreatesMissingErrorWritesNoHistoryColumns(t *
 	cmd.Error = "nonce unread"
 	cmd.Result = &EnrichmentTransitionResult{Chains: []domain.EnrichmentChain{{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "nonce_unread"}}}
 
-	res := Apply(db, scanID, uuid.New(), cmd)
+	res := Apply(db, nil, scanID, uuid.New(), cmd)
 	if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusError {
 		t.Fatalf("result %+v", res)
 	}
@@ -159,7 +160,7 @@ func TestApplyEnrichmentTransition_MissingRunningOrBareErrorIsRejected(t *testin
 			scanID := seedScan(t, db, user, scan.StateSUCCESS)
 			cmd := pendingCmd(user, "t-x")
 			mutate(&cmd)
-			if res := Apply(db, scanID, uuid.New(), cmd); res.Outcome != wallettransition.OutcomeRejected {
+			if res := Apply(db, nil, scanID, uuid.New(), cmd); res.Outcome != wallettransition.OutcomeRejected {
 				t.Fatalf("result %+v", res)
 			}
 			if n := countEnrichments(t, db, scanID); n != 0 {
@@ -191,7 +192,7 @@ func TestApplyEnrichmentTransition_ScanCheckRejectsWithoutWrite(t *testing.T) {
 				scanID := setup(t, db)
 				cmd := pendingCmd(user, "t-1")
 				cmd.TargetState = target
-				res := Apply(db, scanID, uuid.New(), cmd)
+				res := Apply(db, nil, scanID, uuid.New(), cmd)
 				if res.Outcome != wallettransition.OutcomeRejected || res.Status != nil {
 					t.Fatalf("%s: result %+v", target, res)
 				}
@@ -226,7 +227,7 @@ func TestApplyEnrichmentTransition_InsertConflictWithoutVisibleRowIsRejected(t *
 		}
 		cmd := pendingCmd(user, "t-new")
 		cmd.Family = "other"
-		if res := Apply(db, scanID, id, cmd); res.Outcome != wallettransition.OutcomeRejected {
+		if res := Apply(db, nil, scanID, id, cmd); res.Outcome != wallettransition.OutcomeRejected {
 			t.Fatalf("result %+v", res)
 		}
 		var row domain.ScanEnrichmentEntity
@@ -243,7 +244,7 @@ func TestApplyEnrichmentTransition_InsertConflictWithoutVisibleRowIsRejected(t *
 		}).Error; err != nil {
 			t.Fatal(err)
 		}
-		if res := Apply(db, scanID, uuid.New(), pendingCmd(user, "t-loser")); res.Outcome != wallettransition.OutcomeRejected {
+		if res := Apply(db, nil, scanID, uuid.New(), pendingCmd(user, "t-loser")); res.Outcome != wallettransition.OutcomeRejected {
 			t.Fatalf("result %+v", res)
 		}
 		var row domain.ScanEnrichmentEntity
@@ -285,7 +286,7 @@ func TestApplyEnrichmentTransition_CreatesMissingDoneUnresolvedAndReplays(t *tes
 		domain.EnrichmentChain{ChainID: 10, Outcome: domain.EnrichmentOutcomeNotObserved},
 		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"})
 
-	res := Apply(db, scanID, id, cmd)
+	res := Apply(db, nil, scanID, id, cmd)
 	if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
 		t.Fatalf("result %+v", res)
 	}
@@ -304,7 +305,7 @@ func TestApplyEnrichmentTransition_CreatesMissingDoneUnresolvedAndReplays(t *tes
 	if s.PublicKey != "" || s.TransactionHash != "" || s.ExposedNetwork != "" || string(s.PublicKeyRecovery) != "unresolved" {
 		t.Fatalf("history columns %+v", s)
 	}
-	res = Apply(db, scanID, id, cmd)
+	res = Apply(db, nil, scanID, id, cmd)
 	if res.Outcome != wallettransition.OutcomeAlreadyApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
 		t.Fatalf("replay %+v", res)
 	}
@@ -317,7 +318,7 @@ func TestApplyEnrichmentTransition_MissingDoneNeedsObservedOrNotObservedChain(t 
 	user := uuid.New()
 	scanID := seedScan(t, db, user, scan.StateSUCCESS)
 	allError := doneCmd(user, "t-e", domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"})
-	res := Apply(db, scanID, uuid.New(), allError)
+	res := Apply(db, nil, scanID, uuid.New(), allError)
 	if res.Outcome != wallettransition.OutcomeRejected || res.Status != nil || countEnrichments(t, db, scanID) != 0 {
 		t.Fatalf("all-error DONE: %+v", res)
 	}
@@ -326,7 +327,7 @@ func TestApplyEnrichmentTransition_MissingDoneNeedsObservedOrNotObservedChain(t 
 		t.Fatalf("history columns written: %+v err %v", s, err)
 	}
 	ok := doneCmd(user, "t-n", domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeNotObserved})
-	if res := Apply(db, scanID, uuid.New(), ok); res.Outcome != wallettransition.OutcomeApplied {
+	if res := Apply(db, nil, scanID, uuid.New(), ok); res.Outcome != wallettransition.OutcomeApplied {
 		t.Fatalf("not_observed DONE: %+v", res)
 	}
 }
@@ -342,7 +343,7 @@ func TestApplyEnrichmentTransition_ExistingRowAllErrorDoneAndLatePending(t *test
 		for name, cmd := range cmds {
 			sid := seedScan(t, db, user, scan.StateSUCCESS)
 			id := seedEnrichment(t, db, sid, user, status)
-			res := Apply(db, sid, id, cmd)
+			res := Apply(db, nil, sid, id, cmd)
 			want := wallettransition.OutcomeRejected
 			if name == "DONE all error" && status != domain.EnrichmentStatusPending {
 				want = wallettransition.OutcomeAlreadyTerminal
@@ -359,7 +360,7 @@ func TestApplyEnrichmentTransition_ExistingRowAllErrorDoneAndLatePending(t *test
 	for _, status := range []string{domain.EnrichmentStatusDone, domain.EnrichmentStatusError} {
 		sid := seedScan(t, db, user, scan.StateSUCCESS)
 		id := seedEnrichment(t, db, sid, user, status)
-		res := Apply(db, sid, id, pendingCmd(user, "t-late"))
+		res := Apply(db, nil, sid, id, pendingCmd(user, "t-late"))
 		if res.Outcome != wallettransition.OutcomeAlreadyTerminal || res.Status == nil || *res.Status != status {
 			t.Fatalf("PENDING on %s: %+v", status, res)
 		}
@@ -394,7 +395,7 @@ func TestApplyEnrichmentTransition_RunningOnPendingApplies(t *testing.T) {
 	}
 	time.Sleep(10 * time.Millisecond)
 
-	res := Apply(db, scanID, id, runningCmd(user, "t-run"))
+	res := Apply(db, nil, scanID, id, runningCmd(user, "t-run"))
 	if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusRunning {
 		t.Fatalf("result %+v", res)
 	}
@@ -412,7 +413,7 @@ func TestApplyEnrichmentTransition_RunningOnPendingApplies(t *testing.T) {
 	if !reflect.DeepEqual(scanBefore, scanAfter) {
 		t.Fatalf("scan_results changed: %+v -> %+v", scanBefore, scanAfter)
 	}
-	if res := Apply(db, scanID, id, runningCmd(user, "t-run")); res.Outcome != wallettransition.OutcomeAlreadyApplied {
+	if res := Apply(db, nil, scanID, id, runningCmd(user, "t-run")); res.Outcome != wallettransition.OutcomeAlreadyApplied {
 		t.Fatalf("replay %+v", res)
 	}
 }
@@ -431,7 +432,7 @@ func TestApplyEnrichmentTransition_RunningOnRunningOrTerminal(t *testing.T) {
 		scanID := seedScan(t, db, user, scan.StateSUCCESS)
 		id := seedEnrichment(t, db, scanID, user, status)
 		before := readEnrichment(t, db, id)
-		res := Apply(db, scanID, id, runningCmd(user, "t-late"))
+		res := Apply(db, nil, scanID, id, runningCmd(user, "t-late"))
 		if res.Outcome != outcome || res.Status == nil || *res.Status != status {
 			t.Fatalf("RUNNING on %s: %+v", status, res)
 		}
@@ -454,7 +455,7 @@ func TestApplyEnrichmentTransition_RunningRejections(t *testing.T) {
 	if err := db.Where("enrichment_id = ?", deleted).Delete(&domain.ScanEnrichmentEntity{}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if res := Apply(db, deletedScan, deleted, runningCmd(user, "t-d")); res.Outcome != wallettransition.OutcomeRejected {
+	if res := Apply(db, nil, deletedScan, deleted, runningCmd(user, "t-d")); res.Outcome != wallettransition.OutcomeRejected {
 		t.Fatalf("soft-deleted: %+v", res)
 	}
 	var raw domain.ScanEnrichmentEntity
@@ -478,7 +479,7 @@ func TestApplyEnrichmentTransition_RunningRejections(t *testing.T) {
 		"foreign family":    {scanID, wrongFamily},
 	}
 	for name, c := range cases {
-		res := Apply(db, c.scanID, id, c.cmd)
+		res := Apply(db, nil, c.scanID, id, c.cmd)
 		if res.Outcome != wallettransition.OutcomeRejected {
 			t.Fatalf("%s: %+v", name, res)
 		}
@@ -527,7 +528,7 @@ func TestApplyEnrichmentTransition_DoneMergesPendingChainsAndWritesHistory(t *te
 		cmd.Result.PublicKey, cmd.Result.TransactionHash, cmd.Result.ExposedNetwork = "04abcd", "0xaaa", "polygon"
 		cmd.Result.PublicKeyRecovery = "recovered"
 
-		res := Apply(db, scanID, id, cmd)
+		res := Apply(db, nil, scanID, id, cmd)
 		if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
 			t.Fatalf("from %s: %+v", source, res)
 		}
@@ -571,7 +572,7 @@ func TestApplyEnrichmentTransition_DoneWritesOnlyTheFourHistoryColumns(t *testin
 		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeNotObserved})
 	cmd.Result.PublicKey, cmd.Result.TransactionHash, cmd.Result.ExposedNetwork = "04abcd", "0xaaa", "ethereum"
 	cmd.Result.PublicKeyRecovery = "recovered"
-	if res := Apply(db, scanID, id, cmd); res.Outcome != wallettransition.OutcomeApplied {
+	if res := Apply(db, nil, scanID, id, cmd); res.Outcome != wallettransition.OutcomeApplied {
 		t.Fatalf("result %+v", res)
 	}
 
@@ -617,7 +618,7 @@ func TestApplyEnrichmentTransition_DoneMergeRejections(t *testing.T) {
 		id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusPending, stored)
 		beforeRow, beforeScan := readEnrichment(t, db, id), readScan(t, db, scanID)
 
-		res := Apply(db, scanID, id, doneCmd(user, "t-new", chains...))
+		res := Apply(db, nil, scanID, id, doneCmd(user, "t-new", chains...))
 		if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != domain.EnrichmentStatusPending {
 			t.Fatalf("%s: %+v, want rejected with the stored status PENDING", name, res)
 		}
@@ -643,7 +644,7 @@ func TestApplyEnrichmentTransition_DoneUpdateIsScopedBySourceStates(t *testing.T
 		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeObserved, TransactionHash: "0xaaa"},
 		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeNotObserved})
 	cmd.Result.PublicKey = "04abcd"
-	res := Apply(db, scanID, id, cmd)
+	res := Apply(db, nil, scanID, id, cmd)
 	if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != domain.EnrichmentStatusRunning {
 		t.Fatalf("result %+v", res)
 	}
@@ -664,10 +665,10 @@ func TestApplyEnrichmentTransition_DoneReplayIsAlreadyApplied(t *testing.T) {
 	cmd := doneCmd(user, "t-done",
 		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeNotObserved},
 		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeNotObserved})
-	if res := Apply(db, scanID, id, cmd); res.Outcome != wallettransition.OutcomeApplied {
+	if res := Apply(db, nil, scanID, id, cmd); res.Outcome != wallettransition.OutcomeApplied {
 		t.Fatalf("first: %+v", res)
 	}
-	if res := Apply(db, scanID, id, cmd); res.Outcome != wallettransition.OutcomeAlreadyApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
+	if res := Apply(db, nil, scanID, id, cmd); res.Outcome != wallettransition.OutcomeAlreadyApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
 		t.Fatalf("replay: %+v", res)
 	}
 }
@@ -688,7 +689,7 @@ func TestApplyEnrichmentTransition_DoneWithUnreadableStoredChainsIsRejected(t *t
 		log.Logger = zerolog.New(&buf)
 		cmd := doneCmd(user, "t-new", domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeNotObserved})
 		cmd.Result.PublicKey = "04abcd"
-		res := Apply(db, scanID, id, cmd)
+		res := Apply(db, nil, scanID, id, cmd)
 		log.Logger = prev
 
 		if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != domain.EnrichmentStatusPending {
@@ -722,7 +723,7 @@ func TestApplyEnrichmentTransition_DuplicateDoneIsAlreadyTerminalAndKeepsFirstMe
 		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeNotObserved})
 	first.Result.PublicKey, first.Result.TransactionHash, first.Result.ExposedNetwork = "04abcd", "0xaaa", "ethereum"
 	first.Result.PublicKeyRecovery = "recovered"
-	if res := Apply(db, scanID, id, first); res.Outcome != wallettransition.OutcomeApplied {
+	if res := Apply(db, nil, scanID, id, first); res.Outcome != wallettransition.OutcomeApplied {
 		t.Fatalf("first: %+v", res)
 	}
 	beforeRow, beforeScan := readEnrichment(t, db, id), readScan(t, db, scanID)
@@ -733,7 +734,7 @@ func TestApplyEnrichmentTransition_DuplicateDoneIsAlreadyTerminalAndKeepsFirstMe
 	second.SourceStates = []string{domain.EnrichmentStatusPending, domain.EnrichmentStatusRunning}
 	second.Result.PublicKey, second.Result.TransactionHash, second.Result.ExposedNetwork = "04ffff", "0xbbb", "polygon"
 	second.Result.PublicKeyRecovery = "recovered"
-	res := Apply(db, scanID, id, second)
+	res := Apply(db, nil, scanID, id, second)
 	if res.Outcome != wallettransition.OutcomeAlreadyTerminal || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
 		t.Fatalf("duplicate: %+v", res)
 	}
@@ -766,7 +767,7 @@ func TestApplyEnrichmentTransition_ErrorMergesAndFailsRemainingPending(t *testin
 		id := seedChainsEnrichment(t, db, scanID, user, source, stored)
 		before := readScan(t, db, scanID)
 
-		res := Apply(db, scanID, id, errorCmd(user, "t-err", domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"}))
+		res := Apply(db, nil, scanID, id, errorCmd(user, "t-err", domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"}))
 		if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusError {
 			t.Fatalf("from %s: %+v", source, res)
 		}
@@ -808,7 +809,7 @@ func TestApplyEnrichmentTransition_ErrorRejectsUnmatchedBodyChainAndAcceptsAllEr
 		if name == "already replaced" {
 			chains = []domain.EnrichmentChain{c, c}
 		}
-		res := Apply(db, scanID, id, errorCmd(user, "t-bad", chains...))
+		res := Apply(db, nil, scanID, id, errorCmd(user, "t-bad", chains...))
 		if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != domain.EnrichmentStatusRunning {
 			t.Fatalf("%s: %+v", name, res)
 		}
@@ -816,7 +817,7 @@ func TestApplyEnrichmentTransition_ErrorRejectsUnmatchedBodyChainAndAcceptsAllEr
 			t.Fatalf("%s: row changed: %+v", name, got)
 		}
 	}
-	res := Apply(db, scanID, id, errorCmd(user, "t-ok",
+	res := Apply(db, nil, scanID, id, errorCmd(user, "t-ok",
 		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"},
 		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"}))
 	if res.Outcome != wallettransition.OutcomeApplied {
@@ -831,19 +832,19 @@ func TestApplyEnrichmentTransition_ErrorThenLaterCommands(t *testing.T) {
 	user := uuid.New()
 	scanID := seedScan(t, db, user, scan.StateSUCCESS)
 	id := seedChainsEnrichment(t, db, scanID, user, domain.EnrichmentStatusPending, openChains)
-	if res := Apply(db, scanID, id, errorCmd(user, "t-err")); res.Outcome != wallettransition.OutcomeApplied {
+	if res := Apply(db, nil, scanID, id, errorCmd(user, "t-err")); res.Outcome != wallettransition.OutcomeApplied {
 		t.Fatalf("first: %+v", res)
 	}
 	beforeRow, beforeScan := readEnrichment(t, db, id), readScan(t, db, scanID)
 	done := doneCmd(user, "t-other", domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeObserved})
 	cmds := map[string]Command{"ERROR": errorCmd(user, "t-other"), "DONE": done, "RUNNING": runningCmd(user, "t-other")}
 	for name, cmd := range cmds {
-		res := Apply(db, scanID, id, cmd)
+		res := Apply(db, nil, scanID, id, cmd)
 		if res.Outcome != wallettransition.OutcomeAlreadyTerminal || res.Status == nil || *res.Status != domain.EnrichmentStatusError {
 			t.Fatalf("%s: %+v", name, res)
 		}
 	}
-	if res := Apply(db, scanID, id, errorCmd(user, "t-err")); res.Outcome != wallettransition.OutcomeAlreadyApplied {
+	if res := Apply(db, nil, scanID, id, errorCmd(user, "t-err")); res.Outcome != wallettransition.OutcomeAlreadyApplied {
 		t.Fatalf("replay: %+v", res)
 	}
 	if !reflect.DeepEqual(readEnrichment(t, db, id), beforeRow) || !reflect.DeepEqual(readScan(t, db, scanID), beforeScan) {
@@ -854,7 +855,7 @@ func TestApplyEnrichmentTransition_ErrorThenLaterCommands(t *testing.T) {
 	if err := db.Delete(&domain.ScanEnrichmentEntity{}, "enrichment_id = ?", gone).Error; err != nil {
 		t.Fatal(err)
 	}
-	if res := Apply(db, goneScan, gone, errorCmd(user, "t-gone")); res.Outcome != wallettransition.OutcomeRejected {
+	if res := Apply(db, nil, goneScan, gone, errorCmd(user, "t-gone")); res.Outcome != wallettransition.OutcomeRejected {
 		t.Fatalf("soft-deleted: %+v", res)
 	}
 }
@@ -872,7 +873,7 @@ func TestApplyEnrichmentTransition_ErrorWithUnreadableStoredChainsIsRejected(t *
 		var buf bytes.Buffer
 		prev := log.Logger
 		log.Logger = zerolog.New(&buf)
-		res := Apply(db, scanID, id, errorCmd(user, "t-new"))
+		res := Apply(db, nil, scanID, id, errorCmd(user, "t-new"))
 		log.Logger = prev
 
 		if res.Outcome != wallettransition.OutcomeRejected || res.Status == nil || *res.Status != domain.EnrichmentStatusRunning {
@@ -902,7 +903,7 @@ func TestApplyEnrichmentTransition_ErrorWithoutResultFailsPendingChains(t *testi
 		cmd := errorCmd(user, "t-abandon")
 		cmd.Result = nil
 
-		res := Apply(db, scanID, id, cmd)
+		res := Apply(db, nil, scanID, id, cmd)
 		if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusError {
 			t.Fatalf("from %s: %+v", source, res)
 		}
@@ -916,5 +917,158 @@ func TestApplyEnrichmentTransition_ErrorWithoutResultFailsPendingChains(t *testi
 		if err != nil || !reflect.DeepEqual(chains, want) || row.Error != "boom" || row.TransitionID != "t-abandon" {
 			t.Fatalf("from %s: row %+v chains %+v err %v", source, row, chains, err)
 		}
+	}
+}
+
+// scanUsageKindEnrichment is the ledger kind of an ordered enrichment (design §5.21 rule 1).
+const scanUsageKindEnrichment domain.ScanUsageKind = "enrichment"
+
+func seedLedgerRow(t *testing.T, db *gorm.DB, user, id uuid.UUID, kind domain.ScanUsageKind) {
+	t.Helper()
+	if err := db.Create(&domain.ScanUsageEventEntity{UserID: user, ScanID: id, ScanKind: kind}).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ledgerRows(t *testing.T, db *gorm.DB, id uuid.UUID) int64 {
+	t.Helper()
+	var n int64
+	if err := db.Model(&domain.ScanUsageEventEntity{}).Where("scan_id = ?", id).Count(&n).Error; err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// seedOrdered seeds a SUCCESS scan with its own ledger row and a PENDING deployer enrichment with two pending chains.
+// withCredit adds the ledger row of the enrichment.
+func seedOrdered(t *testing.T, db *gorm.DB, user uuid.UUID, withCredit bool) (scanID, enrichmentID uuid.UUID) {
+	t.Helper()
+	scanID = seedScan(t, db, user, scan.StateSUCCESS)
+	seedLedgerRow(t, db, user, scanID, domain.ScanUsageKindWallet)
+	enrichmentID = uuid.New()
+	row := domain.ScanEnrichmentEntity{
+		EnrichmentID: enrichmentID, ScanID: scanID, Family: domain.EnrichmentFamilyDeployer, UserID: user,
+		Status: domain.EnrichmentStatusPending, TransitionID: "t-seed",
+		Chains: `[{"chain_id":1,"outcome":"pending"},{"chain_id":10,"outcome":"pending"}]`,
+	}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if withCredit {
+		seedLedgerRow(t, db, user, enrichmentID, scanUsageKindEnrichment)
+	}
+	return scanID, enrichmentID
+}
+
+func deployerDone(user uuid.UUID, transitionID string) Command {
+	c := doneCmd(user, transitionID,
+		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeObserved, TransactionHash: "0xaaa", Deployer: "0xdep"},
+		domain.EnrichmentChain{ChainID: 10, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"})
+	c.Family, c.QuotaAction = domain.EnrichmentFamilyDeployer, wallettransition.QuotaKeep
+	c.Result.PublicKeyRecovery = ""
+	return c
+}
+
+func deployerError(user uuid.UUID, transitionID string, withResult bool) Command {
+	c := errorCmd(user, transitionID,
+		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"},
+		domain.EnrichmentChain{ChainID: 10, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"})
+	c.Family, c.QuotaAction = domain.EnrichmentFamilyDeployer, wallettransition.QuotaRelease
+	if !withResult {
+		c.Result = nil
+	}
+	return c
+}
+
+// CA5.7, design §5.21 rules 4 and 5: DONE with keep leaves the ledger row of the enrichment in place.
+func TestApplyEnrichmentTransition_DoneKeepsCredit(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID, id := seedOrdered(t, db, user, true)
+
+	res := Apply(db, repository.NewScanUsageLedgerRepository(db), scanID, id, deployerDone(user, "t-done"))
+	if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusDone {
+		t.Fatalf("result %+v", res)
+	}
+	if n := ledgerRows(t, db, id); n != 1 {
+		t.Fatalf("enrichment ledger rows = %d, want 1", n)
+	}
+}
+
+// CA5.8, CA3.6, design §5.21 rules 1 and 5: ERROR with release, with a result or as the abandon, deletes the ledger row of
+// the enrichment and never touches the ledger row of the scan.
+func TestApplyEnrichmentTransition_ErrorReleasesOnlyEnrichmentCredit(t *testing.T) {
+	for name, withResult := range map[string]bool{"with result": true, "abandon without result": false} {
+		db := openDB(t)
+		user := uuid.New()
+		scanID, id := seedOrdered(t, db, user, true)
+
+		res := Apply(db, repository.NewScanUsageLedgerRepository(db), scanID, id, deployerError(user, "t-err", withResult))
+		if res.Outcome != wallettransition.OutcomeApplied || res.Status == nil || *res.Status != domain.EnrichmentStatusError {
+			t.Fatalf("%s: result %+v", name, res)
+		}
+		if n := ledgerRows(t, db, id); n != 0 {
+			t.Fatalf("%s: enrichment ledger rows = %d, want 0", name, n)
+		}
+		if n := ledgerRows(t, db, scanID); n != 1 {
+			t.Fatalf("%s: scan ledger rows = %d, want 1", name, n)
+		}
+	}
+}
+
+// Design §5.21 rule 4: keep without a ledger row, and keep or release without a ledger, are retryable and write nothing.
+func TestApplyEnrichmentTransition_KeepWithoutLedgerRow(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID, id := seedOrdered(t, db, user, false)
+	res := Apply(db, repository.NewScanUsageLedgerRepository(db), scanID, id, deployerDone(user, "t-keep"))
+	if res.Outcome != wallettransition.OutcomeRetryable {
+		t.Fatalf("keep without row: %+v", res)
+	}
+	if row := readEnrichment(t, db, id); row.Status != domain.EnrichmentStatusPending || row.TransitionID != "t-seed" {
+		t.Fatalf("keep without row wrote: %+v", row)
+	}
+
+	for name, cmd := range map[string]Command{"nil ledger keep": deployerDone(user, "t-k"), "nil ledger release": deployerError(user, "t-r", true)} {
+		db := openDB(t)
+		scanID, id := seedOrdered(t, db, user, true)
+		if res := Apply(db, nil, scanID, id, cmd); res.Outcome != wallettransition.OutcomeRetryable {
+			t.Fatalf("%s: %+v", name, res)
+		}
+		if row := readEnrichment(t, db, id); row.Status != domain.EnrichmentStatusPending || ledgerRows(t, db, id) != 1 {
+			t.Fatalf("%s wrote: %+v", name, row)
+		}
+	}
+}
+
+// Design §5.21 rule 5: a redelivered ERROR (already_applied) and an ERROR after DONE (already_terminal) move no credit.
+func TestApplyEnrichmentTransition_QuotaOnlyWhenApplied(t *testing.T) {
+	db := openDB(t)
+	user := uuid.New()
+	scanID, id := seedOrdered(t, db, user, true)
+	ledger := repository.NewScanUsageLedgerRepository(db)
+
+	if res := Apply(db, ledger, scanID, id, deployerError(user, "t-err", true)); res.Outcome != wallettransition.OutcomeApplied {
+		t.Fatalf("first ERROR: %+v", res)
+	}
+	seedLedgerRow(t, db, user, id, scanUsageKindEnrichment)
+	if res := Apply(db, ledger, scanID, id, deployerError(user, "t-err", true)); res.Outcome != wallettransition.OutcomeAlreadyApplied {
+		t.Fatalf("redelivered ERROR: %+v", res)
+	}
+	if n := ledgerRows(t, db, id); n != 1 {
+		t.Fatalf("already_applied moved credit: rows = %d", n)
+	}
+
+	db = openDB(t)
+	scanID, id = seedOrdered(t, db, user, true)
+	ledger = repository.NewScanUsageLedgerRepository(db)
+	if res := Apply(db, ledger, scanID, id, deployerDone(user, "t-done")); res.Outcome != wallettransition.OutcomeApplied {
+		t.Fatalf("DONE: %+v", res)
+	}
+	if res := Apply(db, ledger, scanID, id, deployerError(user, "t-late", false)); res.Outcome != wallettransition.OutcomeAlreadyTerminal {
+		t.Fatalf("ERROR after DONE: %+v", res)
+	}
+	if n := ledgerRows(t, db, id); n != 1 {
+		t.Fatalf("already_terminal moved credit: rows = %d", n)
 	}
 }

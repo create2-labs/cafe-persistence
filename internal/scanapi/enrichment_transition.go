@@ -12,8 +12,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const quotaNone = "none"
-
 type enrichmentTransitionBody struct {
 	TransitionID string                                           `json:"transition_id"`
 	UserID       string                                           `json:"user_id"`
@@ -57,7 +55,7 @@ func (h *Handler) ApplyEnrichmentTransition(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusOK, enrichmentTransitionResponse{Outcome: wallettransition.OutcomeRejected})
 		return
 	}
-	res := enrichmenttransition.Apply(h.walletDB, scanID, enrichmentID, cmd)
+	res := enrichmenttransition.Apply(h.walletDB, h.ledger, scanID, enrichmentID, cmd)
 	writeJSON(w, http.StatusOK, enrichmentTransitionResponse{Outcome: res.Outcome, Status: res.Status})
 }
 
@@ -68,7 +66,7 @@ func enrichmentCommand(headerUser uuid.UUID, body *enrichmentTransitionBody) (en
 		return enrichmenttransition.Command{}, false
 	}
 	if strings.TrimSpace(body.TransitionID) == "" || body.Family != domain.EnrichmentFamilyHistory ||
-		body.QuotaAction != quotaNone || !sourcesValid(body.TargetState, body.SourceStates) {
+		!quotaMatches(body.Family, body.TargetState, body.QuotaAction) || !sourcesValid(body.TargetState, body.SourceStates) {
 		return enrichmenttransition.Command{}, false
 	}
 	errText, ok := errorAndResultValid(body)
@@ -85,6 +83,31 @@ func enrichmentCommand(headerUser uuid.UUID, body *enrichmentTransitionBody) (en
 		Result:       body.Result,
 		Error:        errText,
 	}, true
+}
+
+// quotaMatches applies the pairing of design §5.21 rule 3: history moves no credit, and a deployer enrichment keeps its
+// credit on DONE and releases it on ERROR. Any other quota_action is a rejection.
+func quotaMatches(family, target, action string) bool {
+	want, ok := quotaForEnrichment(family, target)
+	return ok && action == want
+}
+
+// quotaForEnrichment returns the quota_action that the family and the target state pair with.
+func quotaForEnrichment(family, target string) (string, bool) {
+	switch family {
+	case domain.EnrichmentFamilyHistory:
+		return wallettransition.QuotaNone, true
+	case domain.EnrichmentFamilyDeployer:
+		switch target {
+		case domain.EnrichmentStatusPending, domain.EnrichmentStatusRunning:
+			return wallettransition.QuotaNone, true
+		case domain.EnrichmentStatusDone:
+			return wallettransition.QuotaKeep, true
+		case domain.EnrichmentStatusError:
+			return wallettransition.QuotaRelease, true
+		}
+	}
+	return "", false
 }
 
 // sourcesValid applies the source_states rule of the target (design §5.8): DONE and ERROR are never a source.
