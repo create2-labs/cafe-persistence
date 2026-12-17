@@ -421,8 +421,9 @@ func TestScanV1OpenAPI_EnrichmentVocabulary(t *testing.T) {
 			t.Errorf("EnrichmentStatus missing %q", v)
 		}
 	}
-	if !schemaSet(t, schemas, "EnrichmentFamily")["history"] {
-		t.Error("EnrichmentFamily missing history")
+	family := schemaSet(t, schemas, "EnrichmentFamily")
+	if len(family) != 2 || !family["history"] || !family["deployer"] {
+		t.Errorf("EnrichmentFamily = %v, want history and deployer", family)
 	}
 	outcome := schemaSet(t, schemas, "EnrichmentChainOutcome")
 	for _, v := range []string{"pending", "observed", "not_observed", "error"} {
@@ -587,5 +588,20 @@ func TestScanV1OpenAPI_ScanEnrichment(t *testing.T) {
 	rowProps, _ := schemaProps(t, schemas, "WalletScanRow")
 	if _, ok := rowProps["enrichments"]; !ok {
 		t.Error("WalletScanRow.enrichments missing")
+	}
+}
+
+// Design 5.22 rule 6, 5.21 rule 3: the enrichment transition request takes none, keep, and release.
+func TestScanV1OpenAPI_EnrichmentQuotaAction(t *testing.T) {
+	spec := loadScanV1OpenAPISpec(t)
+	schemas := spec["components"].(map[string]any)["schemas"].(map[string]any)
+	props, _ := schemaProps(t, schemas, "EnrichmentTransitionRequest")
+	quota := props["quota_action"].(map[string]any)["enum"].([]any)
+	have := map[string]bool{}
+	for _, v := range quota {
+		have[v.(string)] = true
+	}
+	if len(have) != 3 || !have["none"] || !have["keep"] || !have["release"] {
+		t.Errorf("EnrichmentTransitionRequest.quota_action enum = %#v, want none, keep, release", quota)
 	}
 }

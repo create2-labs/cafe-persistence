@@ -743,7 +743,7 @@ components:
     EnrichmentFamily:
       type: string
       enum: [history, deployer]
-      description: The enrichment transition route accepts `history` only; `deployer` is rejected until increment 4.
+      description: The enrichment transition route accepts `history` and `deployer`; any other family is rejected.
 
     EnrichmentChainOutcome:
       type: string
@@ -767,13 +767,17 @@ components:
           description: Non-empty exactly when outcome is `error`.
         transaction_hash:
           type: string
-          description: Required when outcome is `observed` (history), absent otherwise.
+          description: Required when outcome is `observed` for `history`, absent otherwise. Always absent for `deployer`.
         deployer:
           type: string
-          description: Always absent for the `history` family.
+          description: |
+            `deployer` family only. Required, as a `0x` hex address, when outcome is `observed`; absent
+            otherwise. Stored trimmed and lowercased. Always absent for `history`.
         creation_tx_hash:
           type: string
-          description: Always absent for the `history` family.
+          description: |
+            `deployer` family only. Optional when outcome is `observed`, non-empty when present; absent
+            otherwise. Stored trimmed and lowercased. Always absent for `history`.
 
     EnrichmentTransitionResult:
       type: object
@@ -788,7 +792,9 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/RelatedAddress"
-          description: Deployer family, increment 4. Absent for `history`.
+          description: |
+            `deployer` family, target DONE only: exactly one entry per `observed` chain, with role `deployer`,
+            the chain_id of that chain, and its `deployer` address. Absent otherwise and for `history`.
         public_key:
           type: string
         transaction_hash:
@@ -830,7 +836,10 @@ components:
           $ref: "#/components/schemas/EnrichmentStatus"
         quota_action:
           type: string
-          enum: [none]
+          enum: [none, keep, release]
+          description: |
+            Pairing per family and target. `history`: `none` only. `deployer`: `none` for PENDING and RUNNING,
+            `keep` for DONE, `release` for ERROR. Any other pairing is rejected.
         result:
           $ref: "#/components/schemas/EnrichmentTransitionResult"
           description: |

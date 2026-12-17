@@ -120,6 +120,10 @@ func applyMissing(tx *gorm.DB, ledger repository.ScanUsageLedgerRepository, scan
 	if cmd.TargetState == domain.EnrichmentStatusRunning || !contains(cmd.SourceStates, domain.EnrichmentStatusPending) || cmd.Result == nil {
 		return rejected(nil), nil
 	}
+	// Discovery records every ordered deployer family as PENDING first (design §5.22 rule 5).
+	if cmd.Family == domain.EnrichmentFamilyDeployer && cmd.TargetState != domain.EnrichmentStatusPending {
+		return rejected(nil), nil
+	}
 	if cmd.TargetState == domain.EnrichmentStatusDone && !hasObservation(cmd.Result.Chains) {
 		return rejected(nil), nil
 	}
