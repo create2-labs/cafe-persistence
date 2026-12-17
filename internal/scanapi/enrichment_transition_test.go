@@ -195,7 +195,7 @@ func TestApplyEnrichmentTransition_ProtocolAndRejections(t *testing.T) {
 		"blank transition_id":         func(b map[string]any) { b["transition_id"] = "  " },
 		"body user differs":           func(b map[string]any) { b["user_id"] = uuid.NewString() },
 		"nil user":                    func(b map[string]any) { b["user_id"] = uuid.Nil.String() },
-		"deployer family":             func(b map[string]any) { b["family"] = "deployer" },
+		"unknown family x":            func(b map[string]any) { b["family"] = "x" },
 		"unknown target":              func(b map[string]any) { b["target_state"] = "SUCCESS" },
 		"two sources for PENDING":     func(b map[string]any) { b["source_states"] = []string{"PENDING", "RUNNING"} },
 		"empty sources":               func(b map[string]any) { b["source_states"] = []string{} },
@@ -561,4 +561,265 @@ func readSuccessScan(t *testing.T, db *gorm.DB, id uuid.UUID) domain.ScanResultE
 		t.Fatal(err)
 	}
 	return s
+}
+
+const deployerAddr = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01"
+
+// seedDeployerEnrichment seeds a PENDING deployer enrichment (chains 1 and 10 pending) with its enrichment ledger row.
+func seedDeployerEnrichment(t *testing.T, db *gorm.DB, scanID, user uuid.UUID) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	row := domain.ScanEnrichmentEntity{
+		EnrichmentID: id, ScanID: scanID, Family: domain.EnrichmentFamilyDeployer, UserID: user,
+		Status: domain.EnrichmentStatusPending, TransitionID: "t-seed",
+		Chains: `[{"chain_id":1,"outcome":"pending"},{"chain_id":10,"outcome":"pending"}]`,
+	}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	seedEnrichmentCredit(t, db, user, id)
+	return id
+}
+
+func seedEnrichmentCredit(t *testing.T, db *gorm.DB, user, id uuid.UUID) {
+	t.Helper()
+	if err := db.Create(&domain.ScanUsageEventEntity{UserID: user, ScanID: id, ScanKind: "enrichment"}).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func creditRows(t *testing.T, db *gorm.DB, id uuid.UUID) int64 {
+	t.Helper()
+	var n int64
+	if err := db.Model(&domain.ScanUsageEventEntity{}).Where("scan_id = ?", id).Count(&n).Error; err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// deployerDoneBody is a valid deployer DONE body over chains 1 (observed) and 10 (not_observed); mutate edits it.
+func deployerDoneBody(user uuid.UUID, mutate func(map[string]any)) map[string]any {
+	b := pendingEnrichmentBody("t-dep", user, func(b map[string]any) {
+		b["family"], b["target_state"], b["quota_action"] = "deployer", "DONE", "keep"
+		b["result"] = map[string]any{
+			"chains": []map[string]any{
+				{"chain_id": 1, "outcome": "observed", "deployer": deployerAddr, "creation_tx_hash": "0xabc1"},
+				{"chain_id": 10, "outcome": "not_observed"},
+			},
+			"related_addresses": []map[string]any{{"role": "deployer", "chain_id": 1, "address": deployerAddr}},
+		}
+	})
+	if mutate != nil {
+		mutate(b)
+	}
+	return b
+}
+
+func resultOf(b map[string]any) map[string]any { return b["result"].(map[string]any) }
+
+func chainOf(b map[string]any, i int) map[string]any {
+	return resultOf(b)["chains"].([]map[string]any)[i]
+}
+
+// CA3.1, design §5.22 rules 1 to 3 and §5.21 rule 3: a valid deployer DONE is applied, and each violation is rejected
+// with no write (the enrichment stays PENDING and its credit stays).
+func TestApplyEnrichmentTransition_DeployerRules(t *testing.T) {
+	db := setupScanAPITestDB(t)
+	ts := startEnrichmentAPI(t, db)
+	defer ts.Close()
+	user := uuid.New()
+	scanID := seedSuccessScan(t, db, user, scan.StateSUCCESS)
+
+	okID := seedDeployerEnrichment(t, db, scanID, user)
+	code, got := postEnrichment(t, enrichmentURL(ts.URL, scanID.String(), okID.String()), user, deployerDoneBody(user, nil))
+	assertEnrichmentOutcome(t, "valid deployer DONE", code, got, "applied", "DONE")
+
+	setRecovery := func(k, v string) func(map[string]any) {
+		return func(b map[string]any) { resultOf(b)[k] = v }
+	}
+	cases := map[string]func(map[string]any){
+		"observed without deployer": func(b map[string]any) { delete(chainOf(b, 0), "deployer") },
+		"deployer 0x12":             func(b map[string]any) { chainOf(b, 0)["deployer"] = "0x12" },
+		"deployer on not_observed":  func(b map[string]any) { chainOf(b, 1)["deployer"] = deployerAddr },
+		"deployer on error": func(b map[string]any) {
+			chainOf(b, 1)["outcome"], chainOf(b, 1)["code"], chainOf(b, 1)["deployer"] = "error", "rpc", deployerAddr
+		},
+		"whitespace-only creation_tx_hash":   func(b map[string]any) { chainOf(b, 0)["creation_tx_hash"] = "   " },
+		"creation_tx_hash on not_observed":   func(b map[string]any) { chainOf(b, 1)["creation_tx_hash"] = "0xabc2" },
+		"transaction_hash on deployer chain": func(b map[string]any) { chainOf(b, 0)["transaction_hash"] = "0x01" },
+		"public_key":                         setRecovery("public_key", "04ab"),
+		"transaction_hash":                   setRecovery("transaction_hash", "0x01"),
+		"exposed_network":                    setRecovery("exposed_network", "ethereum"),
+		"public_key_recovery":                setRecovery("public_key_recovery", "unresolved"),
+		"related entry missing":              func(b map[string]any) { delete(resultOf(b), "related_addresses") },
+		"related entry for non-observed": func(b map[string]any) {
+			resultOf(b)["related_addresses"] = append(resultOf(b)["related_addresses"].([]map[string]any), map[string]any{"role": "deployer", "chain_id": 10, "address": deployerAddr})
+		},
+		"related entry with another role": func(b map[string]any) {
+			resultOf(b)["related_addresses"].([]map[string]any)[0]["role"] = "delegation_target"
+		},
+		"related entry with another address": func(b map[string]any) {
+			resultOf(b)["related_addresses"].([]map[string]any)[0]["address"] = "0x1111111111111111111111111111111111111111"
+		},
+		"DONE with quota none":    func(b map[string]any) { b["quota_action"] = "none" },
+		"DONE with quota release": func(b map[string]any) { b["quota_action"] = "release" },
+		"ERROR with quota keep": func(b map[string]any) {
+			b["target_state"], b["error"], b["quota_action"] = "ERROR", "abandoned", "keep"
+			b["result"] = map[string]any{"chains": errorChains()}
+		},
+	}
+	for name, mutate := range cases {
+		scanID := seedSuccessScan(t, db, user, scan.StateSUCCESS)
+		id := seedDeployerEnrichment(t, db, scanID, user)
+		code, got := postEnrichment(t, enrichmentURL(ts.URL, scanID.String(), id.String()), user, deployerDoneBody(user, mutate))
+		assertEnrichmentOutcome(t, name, code, got, "rejected", "")
+		var row domain.ScanEnrichmentEntity
+		if err := db.Where("enrichment_id = ?", id).First(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+		if row.Status != domain.EnrichmentStatusPending || row.TransitionID != "t-seed" || creditRows(t, db, id) != 1 {
+			t.Fatalf("%s: wrote on a rejection: %+v", name, row)
+		}
+	}
+
+	// ERROR with release is the valid pairing.
+	scanID = seedSuccessScan(t, db, user, scan.StateSUCCESS)
+	errID := seedDeployerEnrichment(t, db, scanID, user)
+	errBody := terminalBody("ERROR", user, func(b map[string]any) { b["family"], b["quota_action"] = "deployer", "release" })
+	code, got = postEnrichment(t, enrichmentURL(ts.URL, scanID.String(), errID.String()), user, errBody)
+	assertEnrichmentOutcome(t, "valid deployer ERROR", code, got, "applied", "ERROR")
+	if n := creditRows(t, db, errID); n != 0 {
+		t.Fatalf("ERROR with release left %d credit rows", n)
+	}
+}
+
+// CA3.1, design §5.22 rule 3 and §5.21 rule 3: PENDING takes no related_addresses, and only quota none.
+func TestApplyEnrichmentTransition_DeployerPendingRules(t *testing.T) {
+	db := setupScanAPITestDB(t)
+	ts := startEnrichmentAPI(t, db)
+	defer ts.Close()
+	user := uuid.New()
+	scanID := seedSuccessScan(t, db, user, scan.StateSUCCESS)
+	cases := map[string]func(map[string]any){
+		"related_addresses on PENDING": func(b map[string]any) {
+			resultOf(b)["related_addresses"] = []map[string]any{{"role": "deployer", "chain_id": 1, "address": deployerAddr}}
+		},
+		"PENDING with keep":    func(b map[string]any) { b["quota_action"] = "keep" },
+		"PENDING with release": func(b map[string]any) { b["quota_action"] = "release" },
+	}
+	for name, mutate := range cases {
+		body := deployerPendingBody(user, mutate)
+		code, got := postEnrichment(t, enrichmentURL(ts.URL, scanID.String(), uuid.NewString()), user, body)
+		assertEnrichmentOutcome(t, name, code, got, "rejected", "")
+	}
+	if n := len(enrichmentRows(t, db, scanID)); n != 0 {
+		t.Fatalf("rejections wrote %d rows", n)
+	}
+}
+
+func deployerPendingBody(user uuid.UUID, mutate func(map[string]any)) map[string]any {
+	return pendingEnrichmentBody("t-dep-p", user, func(b map[string]any) {
+		b["family"] = "deployer"
+		b["result"] = map[string]any{"chains": []map[string]any{{"chain_id": 1, "outcome": "pending"}, {"chain_id": 10, "outcome": "pending"}}}
+		if mutate != nil {
+			mutate(b)
+		}
+	})
+}
+
+// CA3.2, design §5.22 rule 5: a missing deployer row is created PENDING only; DONE and ERROR on it are rejected with
+// no row and no credit move.
+func TestApplyEnrichmentTransition_DeployerCreatesPendingOnly(t *testing.T) {
+	db := setupScanAPITestDB(t)
+	ts := startEnrichmentAPI(t, db)
+	defer ts.Close()
+	user := uuid.New()
+	scanID := seedSuccessScan(t, db, user, scan.StateSUCCESS)
+
+	id := uuid.New()
+	code, got := postEnrichment(t, enrichmentURL(ts.URL, scanID.String(), id.String()), user, deployerPendingBody(user, nil))
+	assertEnrichmentOutcome(t, "deployer PENDING", code, got, "applied", "PENDING")
+	rows := enrichmentRows(t, db, scanID)
+	if len(rows) != 1 || rows[0].EnrichmentID != id || rows[0].Family != "deployer" || rows[0].Status != "PENDING" {
+		t.Fatalf("rows %+v", rows)
+	}
+
+	doneID, errID := uuid.New(), uuid.New()
+	seedEnrichmentCredit(t, db, user, doneID)
+	seedEnrichmentCredit(t, db, user, errID)
+	code, got = postEnrichment(t, enrichmentURL(ts.URL, scanID.String(), doneID.String()), user, deployerDoneBody(user, nil))
+	assertEnrichmentOutcome(t, "DONE on missing row", code, got, "rejected", "")
+	errBody := terminalBody("ERROR", user, func(b map[string]any) { b["family"], b["quota_action"] = "deployer", "release" })
+	code, got = postEnrichment(t, enrichmentURL(ts.URL, scanID.String(), errID.String()), user, errBody)
+	assertEnrichmentOutcome(t, "ERROR on missing row", code, got, "rejected", "")
+	if n := len(enrichmentRows(t, db, scanID)); n != 1 {
+		t.Fatalf("rejections created rows: %d rows", n)
+	}
+	if creditRows(t, db, doneID) != 1 || creditRows(t, db, errID) != 1 {
+		t.Fatal("a rejection moved credit")
+	}
+}
+
+// CA3.3, design §5.22 rule 4: an accepted DONE stores deployer and creation_tx_hash trimmed and lowercased, keeps the
+// credit, and inserts no related row before OC-P62c (§11.7).
+func TestApplyEnrichmentTransition_DeployerDoneStoresChains(t *testing.T) {
+	db := setupScanAPITestDB(t)
+	ts := startEnrichmentAPI(t, db)
+	defer ts.Close()
+	user := uuid.New()
+	scanID := seedSuccessScan(t, db, user, scan.StateSUCCESS)
+	id := seedDeployerEnrichment(t, db, scanID, user)
+
+	body := deployerDoneBody(user, func(b map[string]any) {
+		chainOf(b, 0)["deployer"] = "  " + deployerAddr + " "
+		chainOf(b, 0)["creation_tx_hash"] = " 0xABC1DEf "
+	})
+	code, got := postEnrichment(t, enrichmentURL(ts.URL, scanID.String(), id.String()), user, body)
+	assertEnrichmentOutcome(t, "deployer DONE", code, got, "applied", "DONE")
+
+	var row domain.ScanEnrichmentEntity
+	if err := db.Where("enrichment_id = ?", id).First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	chains, err := row.DecodeChains()
+	if err != nil || len(chains) != 2 {
+		t.Fatalf("chains %+v err %v", chains, err)
+	}
+	if chains[0].ChainID != 1 || chains[0].Outcome != "observed" || chains[0].Deployer != strings.ToLower(deployerAddr) || chains[0].CreationTxHash != "0xabc1def" {
+		t.Fatalf("chain 1 %+v", chains[0])
+	}
+	if chains[1].Deployer != "" || chains[1].CreationTxHash != "" {
+		t.Fatalf("chain 10 %+v", chains[1])
+	}
+	if creditRows(t, db, id) != 1 {
+		t.Fatal("keep must leave the credit row")
+	}
+	var related int64
+	if err := db.Model(&domain.ScanRelatedAddressEntity{}).Count(&related).Error; err != nil || related != 0 {
+		t.Fatalf("related rows %d err %v, want none before OC-P62c", related, err)
+	}
+}
+
+// Plan open item (OC-P62a review), design §5.21 rule 3: the pairing of family and target with quota_action.
+func TestQuotaForEnrichment_Pairing(t *testing.T) {
+	cases := []struct {
+		family, target, want string
+		ok                   bool
+	}{
+		{"history", "PENDING", "none", true},
+		{"history", "DONE", "none", true},
+		{"history", "ERROR", "none", true},
+		{"deployer", "PENDING", "none", true},
+		{"deployer", "RUNNING", "none", true},
+		{"deployer", "DONE", "keep", true},
+		{"deployer", "ERROR", "release", true},
+		{"deployer", "SUCCESS", "", false},
+		{"x", "DONE", "", false},
+	}
+	for _, c := range cases {
+		got, ok := quotaForEnrichment(c.family, c.target)
+		if got != c.want || ok != c.ok {
+			t.Errorf("quotaForEnrichment(%q, %q) = (%q, %v), want (%q, %v)", c.family, c.target, got, ok, c.want, c.ok)
+		}
+	}
 }
