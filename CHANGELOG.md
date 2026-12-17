@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.3.0](https://github.com/create2-labs/cafe-persistence/compare/v3.2.0...v3.3.0) (2026-12-17)
+
+
+### Features
+
+* **enrichment:** accept deployer commands ([a66da98](https://github.com/create2-labs/cafe-persistence/commit/a66da98a2ef8af1afcc58c18d90dd5d00a664ad3))
+* **enrichment:** accept deployer commands ([b8eb973](https://github.com/create2-labs/cafe-persistence/commit/b8eb9732a6b27433307e93c73700ec900703fa00))
+* **enrichment:** keep or release the credit of an ordered enrichment ([fa1b1e0](https://github.com/create2-labs/cafe-persistence/commit/fa1b1e07552eb56afff0b10caa47330811e7ae10))
+* **enrichment:** keep or release the credit of an ordered enrichment ([d9583f1](https://github.com/create2-labs/cafe-persistence/commit/d9583f11e5dc64c77fe37d93423c39cf8301b3a2))
+
+
+### Bug Fixes
+
+* go upgraded to 1.27.5 ([afe1b2e](https://github.com/create2-labs/cafe-persistence/commit/afe1b2e532f1fadcefd0db2ea901fb4640808c21))
+
 ## [3.2.0](https://github.com/create2-labs/cafe-persistence/compare/v3.1.0...v3.2.0) (2026-12-02)
 
 
