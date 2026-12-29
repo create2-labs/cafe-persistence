@@ -50,8 +50,9 @@ func (r *scanResultRepository) FindOwnedWalletScanByID(userID, scanID uuid.UUID)
 	return &ent, nil
 }
 
-// DeleteOwnedWalletScan soft-deletes an owned scan with its related-address and enrichment rows
-// in one transaction. The scan row is written first: this is the lock order the enrichment
+// DeleteOwnedWalletScan soft-deletes an owned scan with its related-address and enrichment rows,
+// and deletes the credit reservation of each ordered enrichment still pending or running, in one
+// transaction. The scan row is written first: this is the lock order the enrichment
 // transition relies on. It returns false, and writes nothing else, when no owned live scan matches.
 func (r *scanResultRepository) DeleteOwnedWalletScan(userID, scanID uuid.UUID) (bool, error) {
 	var deleted bool
@@ -65,6 +66,13 @@ func (r *scanResultRepository) DeleteOwnedWalletScan(userID, scanID uuid.UUID) (
 		}
 		if err := tx.Where("scan_id = ?", scanID).Delete(&domain.ScanRelatedAddressEntity{}).Error; err != nil {
 			return fmt.Errorf("delete related addresses: %w", err)
+		}
+		// Release the credit of each ordered enrichment still open (design §5.24). It runs before the
+		// enrichment rows are soft-deleted, which would hide them from the subquery.
+		open := tx.Model(&domain.ScanEnrichmentEntity{}).Select("enrichment_id").
+			Where("scan_id = ? AND status IN ?", scanID, []string{domain.EnrichmentStatusPending, domain.EnrichmentStatusRunning})
+		if err := tx.Where("scan_id IN (?)", open).Delete(&domain.ScanUsageEventEntity{}).Error; err != nil {
+			return fmt.Errorf("release open enrichment credits: %w", err)
 		}
 		if err := tx.Where("scan_id = ?", scanID).Delete(&domain.ScanEnrichmentEntity{}).Error; err != nil {
 			return fmt.Errorf("delete enrichments: %w", err)
