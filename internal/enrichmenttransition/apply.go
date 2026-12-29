@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"cafe-persistence/internal/domain"
 	"cafe-persistence/internal/repository"
@@ -249,8 +250,38 @@ func applyDone(tx *gorm.DB, ledger repository.ScanUsageLedgerRepository, scanID 
 			return Result{}, err
 		}
 	}
+	if cmd.Family == domain.EnrichmentFamilyDeployer {
+		if err := insertDeployerRelated(tx, scanID, row.EnrichmentID, cmd.Result.RelatedAddresses, merged); err != nil {
+			return Result{}, err
+		}
+	}
 	done := domain.EnrichmentStatusDone
 	return Result{Outcome: wallettransition.OutcomeApplied, Status: &done}, nil
+}
+
+// insertDeployerRelated inserts one scan_related_addresses row of role deployer per related entry, in the order of
+// the merged chains (design §5.23). The creation transaction hash is the one stored on the chain of the entry.
+// A row already present is kept. Nothing else is written: no scan_results column and no other related row.
+func insertDeployerRelated(tx *gorm.DB, scanID, enrichmentID uuid.UUID, related []addressv1.Related, chains []domain.EnrichmentChain) error {
+	for _, c := range chains {
+		for _, r := range related {
+			if r.ChainID != c.ChainID {
+				continue
+			}
+			row := domain.ScanRelatedAddressEntity{
+				ScanID:         scanID,
+				ChainID:        c.ChainID,
+				Role:           string(addressv1.RelatedRoleDeployer),
+				Address:        strings.ToLower(strings.TrimSpace(r.Address)),
+				EnrichmentID:   &enrichmentID,
+				CreationTxHash: c.CreationTxHash,
+			}
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+				return fmt.Errorf("insert deployer related address: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // applyError fails a PENDING or RUNNING row (design §5.9, Chain merge): the body chains replace the stored pending

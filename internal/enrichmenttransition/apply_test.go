@@ -12,6 +12,7 @@ import (
 	"cafe-persistence/internal/wallettransition"
 	"cafe-persistence/pkg/scan"
 
+	addressv1 "github.com/create2-labs/cafe-contracts/observation/address/v1"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -1070,5 +1071,201 @@ func TestApplyEnrichmentTransition_QuotaOnlyWhenApplied(t *testing.T) {
 	}
 	if n := ledgerRows(t, db, id); n != 1 {
 		t.Fatalf("already_terminal moved credit: rows = %d", n)
+	}
+}
+
+// openRelatedDB is openDB with the scan_related_addresses table.
+func openRelatedDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := openDB(t)
+	if err := db.AutoMigrate(&domain.ScanRelatedAddressEntity{}); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+const deployerOpenChains = `[{"chain_id":1,"outcome":"pending"},{"chain_id":10,"outcome":"pending"},{"chain_id":137,"outcome":"pending"}]`
+
+// seedDeployerRow seeds a SUCCESS scan with its ledger row and a PENDING deployer enrichment over three pending chains,
+// plus the ledger row of the enrichment.
+func seedDeployerRow(t *testing.T, db *gorm.DB, user uuid.UUID) (scanID, enrichmentID uuid.UUID) {
+	t.Helper()
+	scanID = seedScan(t, db, user, scan.StateSUCCESS)
+	seedLedgerRow(t, db, user, scanID, domain.ScanUsageKindWallet)
+	enrichmentID = uuid.New()
+	row := domain.ScanEnrichmentEntity{
+		EnrichmentID: enrichmentID, ScanID: scanID, Family: domain.EnrichmentFamilyDeployer, UserID: user,
+		Status: domain.EnrichmentStatusPending, TransitionID: "t-seed", Chains: deployerOpenChains,
+	}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	seedLedgerRow(t, db, user, enrichmentID, scanUsageKindEnrichment)
+	return scanID, enrichmentID
+}
+
+// deployerDoneWithRelated is a DONE with two observed chains (one with a creation hash) and one not_observed chain,
+// and a related address (mixed case) for each observed chain.
+func deployerDoneWithRelated(user uuid.UUID, transitionID string) Command {
+	c := doneCmd(user, transitionID,
+		domain.EnrichmentChain{ChainID: 1, Outcome: domain.EnrichmentOutcomeObserved, Deployer: "0xAbCd000000000000000000000000000000000001", CreationTxHash: "0xcreation1"},
+		domain.EnrichmentChain{ChainID: 10, Outcome: domain.EnrichmentOutcomeObserved, Deployer: "0xAbCd000000000000000000000000000000000002"},
+		domain.EnrichmentChain{ChainID: 137, Outcome: domain.EnrichmentOutcomeNotObserved})
+	c.Family, c.QuotaAction = domain.EnrichmentFamilyDeployer, wallettransition.QuotaKeep
+	c.Result.PublicKeyRecovery = ""
+	c.Result.RelatedAddresses = []addressv1.Related{
+		{Role: addressv1.RelatedRoleDeployer, ChainID: 1, Address: "0xAbCd000000000000000000000000000000000001"},
+		{Role: addressv1.RelatedRoleDeployer, ChainID: 10, Address: "0xAbCd000000000000000000000000000000000002"},
+	}
+	return c
+}
+
+func relatedRows(t *testing.T, db *gorm.DB, scanID uuid.UUID, role string) []domain.ScanRelatedAddressEntity {
+	t.Helper()
+	var rows []domain.ScanRelatedAddressEntity
+	if err := db.Unscoped().Where("scan_id = ? AND role = ?", scanID, role).Order("chain_id").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+// CA3.2, CA3.5, design §5.23 rule 1: a deployer DONE inserts one deployer row per related address, with the enrichment id,
+// the lowercased address and the creation hash of the stored chain (empty when absent); delegation_target rows are unchanged;
+// a redelivered DONE inserts nothing more.
+func TestApplyEnrichmentTransition_DeployerDoneInsertsRelated(t *testing.T) {
+	db := openRelatedDB(t)
+	user := uuid.New()
+	scanID, id := seedDeployerRow(t, db, user)
+	deleg := domain.ScanRelatedAddressEntity{ScanID: scanID, ChainID: 1, Role: "delegation_target", Address: "0xde1e"}
+	if err := db.Create(&deleg).Error; err != nil {
+		t.Fatal(err)
+	}
+	ledger := repository.NewScanUsageLedgerRepository(db)
+
+	if res := Apply(db, ledger, scanID, id, deployerDoneWithRelated(user, "t-done")); res.Outcome != wallettransition.OutcomeApplied {
+		t.Fatalf("DONE: %+v", res)
+	}
+	rows := relatedRows(t, db, scanID, "deployer")
+	if len(rows) != 2 {
+		t.Fatalf("deployer rows = %d, want 2: %+v", len(rows), rows)
+	}
+	want := []struct {
+		chain int64
+		addr  string
+		hash  string
+	}{
+		{1, "0xabcd000000000000000000000000000000000001", "0xcreation1"},
+		{10, "0xabcd000000000000000000000000000000000002", ""},
+	}
+	for i, w := range want {
+		r := rows[i]
+		if r.ChainID != w.chain || r.Address != w.addr || r.CreationTxHash != w.hash {
+			t.Errorf("row %d = %+v, want chain %d address %s hash %q", i, r, w.chain, w.addr, w.hash)
+		}
+		if r.EnrichmentID == nil || *r.EnrichmentID != id {
+			t.Errorf("row %d enrichment_id = %v, want %s", i, r.EnrichmentID, id)
+		}
+	}
+	if d := relatedRows(t, db, scanID, "delegation_target"); len(d) != 1 || d[0].Address != "0xde1e" || d[0].EnrichmentID != nil {
+		t.Fatalf("delegation_target rows changed: %+v", d)
+	}
+
+	if res := Apply(db, ledger, scanID, id, deployerDoneWithRelated(user, "t-done")); res.Outcome != wallettransition.OutcomeAlreadyApplied {
+		t.Fatalf("redelivered DONE: %+v", res)
+	}
+	if n := len(relatedRows(t, db, scanID, "deployer")); n != 2 {
+		t.Fatalf("redelivered DONE changed deployer rows: %d", n)
+	}
+}
+
+// CA5.6, ET6, design §5.23 rule 2: a deployer DONE that inserts its related rows leaves the scan_results row identical,
+// updated_at included.
+func TestApplyEnrichmentTransition_DeployerNeverWritesQualification(t *testing.T) {
+	db := openRelatedDB(t)
+	user := uuid.New()
+	scanID, id := seedDeployerRow(t, db, user)
+	if err := db.Model(&domain.ScanResultEntity{}).Where("id = ?", scanID).Updates(map[string]any{
+		"account_type": "contract", "chains": `[{"chain_id":1,"qualification":"contract"}]`, "unobserved_chain_ids": "[10]",
+		"anomalies": "[]", "risk_score": 0.5, "key_exposed": true, "error": "kept", "transition_id": "t-wallet",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	before := readScan(t, db, scanID)
+
+	if res := Apply(db, repository.NewScanUsageLedgerRepository(db), scanID, id, deployerDoneWithRelated(user, "t-done")); res.Outcome != wallettransition.OutcomeApplied {
+		t.Fatalf("DONE: %+v", res)
+	}
+	if n := len(relatedRows(t, db, scanID, "deployer")); n != 2 {
+		t.Fatalf("deployer rows = %d, want 2", n)
+	}
+	if after := readScan(t, db, scanID); !reflect.DeepEqual(before, after) {
+		t.Fatalf("scan_results row changed:\nbefore %+v\nafter  %+v", before, after)
+	}
+}
+
+// Design §5.23 rule 2: ERROR, RUNNING and a rejected DONE insert no related row.
+func TestApplyEnrichmentTransition_DeployerNonDoneInsertsNoRelated(t *testing.T) {
+	related := []addressv1.Related{{Role: addressv1.RelatedRoleDeployer, ChainID: 1, Address: "0xAbCd000000000000000000000000000000000001"}}
+	cases := map[string]func(user uuid.UUID) Command{
+		"error with result": func(u uuid.UUID) Command {
+			c := deployerError(u, "t-x", true)
+			c.Result.RelatedAddresses = related
+			return c
+		},
+		"running": func(u uuid.UUID) Command {
+			c := runningCmd(u, "t-x")
+			c.Family = domain.EnrichmentFamilyDeployer
+			c.Result = &EnrichmentTransitionResult{Chains: []domain.EnrichmentChain{{ChainID: 1, Outcome: domain.EnrichmentOutcomePending}}, RelatedAddresses: related}
+			return c
+		},
+		"rejected done without observation": func(u uuid.UUID) Command {
+			c := deployerDoneWithRelated(u, "t-x")
+			c.Result.Chains = []domain.EnrichmentChain{{ChainID: 1, Outcome: domain.EnrichmentOutcomeError, Code: "rpc_unavailable"}}
+			c.Result.RelatedAddresses = related
+			return c
+		},
+		"rejected done unmatched chain": func(u uuid.UUID) Command {
+			c := deployerDoneWithRelated(u, "t-x")
+			c.Result.Chains = []domain.EnrichmentChain{{ChainID: 8453, Outcome: domain.EnrichmentOutcomeObserved}}
+			return c
+		},
+	}
+	for name, build := range cases {
+		db := openRelatedDB(t)
+		user := uuid.New()
+		scanID, id := seedDeployerRow(t, db, user)
+		Apply(db, repository.NewScanUsageLedgerRepository(db), scanID, id, build(user))
+		if n := len(relatedRows(t, db, scanID, "deployer")); n != 0 {
+			t.Errorf("%s: deployer rows = %d, want 0", name, n)
+		}
+	}
+
+	// A DONE of another user is rejected by the scan check.
+	db := openRelatedDB(t)
+	scanID, id := seedDeployerRow(t, db, uuid.New())
+	if res := Apply(db, nil, scanID, id, deployerDoneWithRelated(uuid.New(), "t-x")); res.Outcome != wallettransition.OutcomeRejected {
+		t.Fatalf("foreign user: %+v", res)
+	}
+	if n := len(relatedRows(t, db, scanID, "deployer")); n != 0 {
+		t.Errorf("foreign user: deployer rows = %d, want 0", n)
+	}
+}
+
+// Design §5.23 rule 3: an insert error (the related table is missing) aborts the transaction: retryable_error, the
+// enrichment row and its credit unchanged.
+func TestApplyEnrichmentTransition_DeployerInsertErrorIsRetryableAndWritesNothing(t *testing.T) {
+	db := openDB(t) // no scan_related_addresses table: the insert fails
+	user := uuid.New()
+	scanID, id := seedDeployerRow(t, db, user)
+
+	res := Apply(db, repository.NewScanUsageLedgerRepository(db), scanID, id, deployerDoneWithRelated(user, "t-done"))
+	if res.Outcome != wallettransition.OutcomeRetryable {
+		t.Fatalf("result %+v, want retryable", res)
+	}
+	if row := readEnrichment(t, db, id); row.Status != domain.EnrichmentStatusPending || row.TransitionID != "t-seed" || row.Chains != deployerOpenChains {
+		t.Fatalf("enrichment written: %+v", row)
+	}
+	if n := ledgerRows(t, db, id); n != 1 {
+		t.Fatalf("enrichment ledger rows = %d, want 1", n)
 	}
 }
