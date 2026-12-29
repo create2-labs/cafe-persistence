@@ -21,6 +21,7 @@ func setupScanResultTestDB(t *testing.T) (*gorm.DB, ScanResultRepository) {
 		&domain.ScanResultEntity{},
 		&domain.ScanRelatedAddressEntity{},
 		&domain.ScanEnrichmentEntity{},
+		&domain.ScanUsageEventEntity{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -156,6 +157,7 @@ func TestDeleteOwnedWalletScan_RollsBackOnError(t *testing.T) {
 	db, repo := setupScanResultTestDB(t)
 	userID := uuid.New()
 	scanID := seedScanWithChildren(t, db, userID)
+	enrichmentID := seedOrderedEnrichment(t, db, userID, scanID, "PENDING")
 
 	if err := db.Migrator().DropTable(&domain.ScanEnrichmentEntity{}); err != nil {
 		t.Fatalf("drop scan_enrichments: %v", err)
@@ -175,6 +177,95 @@ func TestDeleteOwnedWalletScan_RollsBackOnError(t *testing.T) {
 	}
 	if related.deleted != 0 || related.live != 2 {
 		t.Errorf("related rows not rolled back: %+v", related)
+	}
+	// CA5.8: the release of step 2b is part of the rolled back transaction.
+	if n := countLedgerRows(t, db, enrichmentID); n != 1 {
+		t.Errorf("enrichment ledger row not kept on rollback: %d", n)
+	}
+}
+
+// seedOrderedEnrichment inserts a deployer enrichment of scanID in the given status and its ledger row; it returns
+// the enrichment id, which is the scan_id of the ledger row.
+func seedOrderedEnrichment(t *testing.T, db *gorm.DB, userID, scanID uuid.UUID, status string) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if err := db.Create(&domain.ScanEnrichmentEntity{
+		EnrichmentID: id, ScanID: scanID, Family: "deployer", UserID: userID,
+		Status: status, Chains: "[]", TransitionID: "t1",
+	}).Error; err != nil {
+		t.Fatalf("seed ordered enrichment: %v", err)
+	}
+	seedLedgerRow(t, db, userID, id)
+	return id
+}
+
+func seedLedgerRow(t *testing.T, db *gorm.DB, userID, ledgerScanID uuid.UUID) {
+	t.Helper()
+	if err := db.Create(&domain.ScanUsageEventEntity{
+		UserID: userID, ScanID: ledgerScanID, ScanKind: domain.ScanUsageKindWallet, ConsumedAt: time.Now(),
+	}).Error; err != nil {
+		t.Fatalf("seed ledger row: %v", err)
+	}
+}
+
+func countLedgerRows(t *testing.T, db *gorm.DB, ledgerScanID uuid.UUID) int64 {
+	t.Helper()
+	var n int64
+	if err := db.Model(&domain.ScanUsageEventEntity{}).Where("scan_id = ?", ledgerScanID).Count(&n).Error; err != nil {
+		t.Fatalf("count ledger rows: %v", err)
+	}
+	return n
+}
+
+// Design §5.24 (OC-P62d), CA5.7, CA5.8: deleting a scan deletes the ledger row of each ordered enrichment still
+// PENDING or RUNNING, keeps the scan's own row, and keeps the rows of answered enrichments and of other scans.
+func TestDeleteOwnedWalletScan_ReleasesOpenOrderedCredit(t *testing.T) {
+	for _, status := range []string{"PENDING", "RUNNING"} {
+		t.Run(status, func(t *testing.T) {
+			db, repo := setupScanResultTestDB(t)
+			userID := uuid.New()
+			first := seedScanWithChildren(t, db, userID)
+			seedLedgerRow(t, db, userID, first)
+			open := seedOrderedEnrichment(t, db, userID, first, status)
+
+			other := seedScanWithChildren(t, db, userID)
+			seedLedgerRow(t, db, userID, other)
+			answered := seedOrderedEnrichment(t, db, userID, other, "DONE")
+
+			deleted, err := repo.DeleteOwnedWalletScan(userID, first)
+			if err != nil || !deleted {
+				t.Fatalf("delete = %v, %v", deleted, err)
+			}
+			if n := countLedgerRows(t, db, open); n != 0 {
+				t.Errorf("open enrichment credit not released: %d row(s)", n)
+			}
+			if n := countLedgerRows(t, db, first); n != 1 {
+				t.Errorf("scan ledger row changed: %d row(s)", n)
+			}
+			if n := countLedgerRows(t, db, answered); n != 1 {
+				t.Errorf("DONE enrichment of another scan lost its credit: %d row(s)", n)
+			}
+			if n := countLedgerRows(t, db, other); n != 1 {
+				t.Errorf("other scan ledger row changed: %d row(s)", n)
+			}
+		})
+	}
+}
+
+// Design §5.24: a DONE enrichment of the deleted scan keeps its credit (it was answered, CA5.7), and a history
+// record, which has no ledger row, releases nothing.
+func TestDeleteOwnedWalletScan_KeepsCreditOfAnsweredEnrichment(t *testing.T) {
+	db, repo := setupScanResultTestDB(t)
+	userID := uuid.New()
+	scanID := seedScanWithChildren(t, db, userID)
+	answered := seedOrderedEnrichment(t, db, userID, scanID, "DONE")
+
+	deleted, err := repo.DeleteOwnedWalletScan(userID, scanID)
+	if err != nil || !deleted {
+		t.Fatalf("delete = %v, %v", deleted, err)
+	}
+	if n := countLedgerRows(t, db, answered); n != 1 {
+		t.Errorf("DONE enrichment credit released: %d row(s)", n)
 	}
 }
 

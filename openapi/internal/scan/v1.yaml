@@ -440,8 +440,9 @@ paths:
       tags: [wallet-scans]
       summary: Delete owner wallet scan row
       description: |
-        Soft-deletes the Postgres row, its related-address rows, and its enrichment rows in one
-        transaction, and clears correlated Redis cache keys when this was the last row for the
+        Soft-deletes the Postgres row, its related-address rows, and its enrichment rows, and deletes
+        the credit reservation of each ordered enrichment of the scan that is still pending or
+        running, in one transaction, and clears correlated Redis cache keys when this was the last row for the
         address. **Does not** perform W3 policy reference checks — Discovery
         guards immutability before calling this endpoint (ADR §9.3).
       operationId: deleteWalletScan
