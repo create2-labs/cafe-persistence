@@ -761,7 +761,7 @@ func TestApplyEnrichmentTransition_DeployerCreatesPendingOnly(t *testing.T) {
 }
 
 // CA3.3, design §5.22 rule 4: an accepted DONE stores deployer and creation_tx_hash trimmed and lowercased, keeps the
-// credit, and inserts no related row before OC-P62c (§11.7).
+// credit, and inserts its related row (§5.23 rule 1).
 func TestApplyEnrichmentTransition_DeployerDoneStoresChains(t *testing.T) {
 	db := setupScanAPITestDB(t)
 	ts := startEnrichmentAPI(t, db)
@@ -794,9 +794,14 @@ func TestApplyEnrichmentTransition_DeployerDoneStoresChains(t *testing.T) {
 	if creditRows(t, db, id) != 1 {
 		t.Fatal("keep must leave the credit row")
 	}
-	var related int64
-	if err := db.Model(&domain.ScanRelatedAddressEntity{}).Count(&related).Error; err != nil || related != 0 {
-		t.Fatalf("related rows %d err %v, want none before OC-P62c", related, err)
+	// Design §5.23 rule 1: one deployer row per related_addresses entry of the body (one here), tied to the enrichment.
+	wantRelated := len(resultOf(body)["related_addresses"].([]map[string]any))
+	var related []domain.ScanRelatedAddressEntity
+	if err := db.Where("scan_id = ?", scanID).Find(&related).Error; err != nil || len(related) != wantRelated {
+		t.Fatalf("related rows %d err %v, want %d", len(related), err, wantRelated)
+	}
+	if related[0].Role != "deployer" || related[0].EnrichmentID == nil || *related[0].EnrichmentID != id {
+		t.Fatalf("related row %+v, want role deployer and enrichment_id %s", related[0], id)
 	}
 }
 
